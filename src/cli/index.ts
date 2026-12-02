@@ -1191,8 +1191,31 @@ program
     "comma-separated browser Origin allowlist (requests without Origin are always allowed)",
     process.env.BIG_BRAIN_MCP_ALLOWED_ORIGINS,
   )
+  .option(
+    "--auth <mode>",
+    "token (BIG_BRAIN_MCP_TOKEN) or cloudflare-access",
+    process.env.BIG_BRAIN_MCP_AUTH ?? "token",
+  )
+  .option(
+    "--access-team-domain <domain>",
+    "Cloudflare Access team name or domain, e.g. myteam.cloudflareaccess.com",
+    process.env.BIG_BRAIN_MCP_ACCESS_TEAM_DOMAIN,
+  )
+  .option(
+    "--access-aud <tag>",
+    "Cloudflare Access application AUD tag",
+    process.env.BIG_BRAIN_MCP_ACCESS_AUD,
+  )
   .action(
-    (opts: { host: string; port: string; allowedHosts?: string; allowedOrigins?: string }) => {
+    (opts: {
+      host: string;
+      port: string;
+      allowedHosts?: string;
+      allowedOrigins?: string;
+      auth: string;
+      accessTeamDomain?: string;
+      accessAud?: string;
+    }) => {
       const globalOpts = program.opts<{ vault?: string }>();
       const serverPath = path.join(
         path.dirname(fileURLToPath(import.meta.url)),
@@ -1204,6 +1227,10 @@ program
       if (globalOpts.vault) args.push("--vault", globalOpts.vault);
       if (opts.allowedHosts) args.push("--allowed-hosts", opts.allowedHosts);
       if (opts.allowedOrigins) args.push("--allowed-origins", opts.allowedOrigins);
+      args.push("--auth", opts.auth);
+      if (opts.accessTeamDomain !== undefined)
+        args.push("--access-team-domain", opts.accessTeamDomain);
+      if (opts.accessAud !== undefined) args.push("--access-aud", opts.accessAud);
       const child = spawn(process.execPath, [serverPath, ...args], { stdio: "inherit" });
       child.on("exit", (code, signal) =>
         process.exit(code ?? (signal ? 128 + os.constants.signals[signal] : 1)),

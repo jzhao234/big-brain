@@ -3,7 +3,7 @@ import { Command } from "commander";
 import { resolveVault } from "../core/config.js";
 import { settlePushes } from "../core/git.js";
 import { Vault } from "../core/vault.js";
-import { createRemoteMcpApp } from "./http-server.js";
+import { createRemoteMcpApp, type RemoteMcpOptions } from "./http-server.js";
 
 interface HttpCliOptions {
   vault?: string;
@@ -11,6 +11,9 @@ interface HttpCliOptions {
   port: string;
   allowedHosts?: string;
   allowedOrigins?: string;
+  auth: string;
+  accessTeamDomain?: string;
+  accessAud?: string;
 }
 
 const program = new Command()
@@ -29,6 +32,21 @@ const program = new Command()
     "comma-separated browser Origin allowlist (requests without Origin are always allowed)",
     process.env.BIG_BRAIN_MCP_ALLOWED_ORIGINS,
   )
+  .option(
+    "--auth <mode>",
+    "token (BIG_BRAIN_MCP_TOKEN) or cloudflare-access",
+    process.env.BIG_BRAIN_MCP_AUTH ?? "token",
+  )
+  .option(
+    "--access-team-domain <domain>",
+    "Cloudflare Access team name or domain, e.g. myteam.cloudflareaccess.com",
+    process.env.BIG_BRAIN_MCP_ACCESS_TEAM_DOMAIN,
+  )
+  .option(
+    "--access-aud <tag>",
+    "Cloudflare Access application AUD tag",
+    process.env.BIG_BRAIN_MCP_ACCESS_AUD,
+  )
   .parse();
 
 const options = program.opts<HttpCliOptions>();
@@ -38,7 +56,21 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
   process.exit(1);
 }
 
-const token = process.env.BIG_BRAIN_MCP_TOKEN ?? "";
+let auth: Pick<RemoteMcpOptions, "token" | "cloudflareAccess">;
+if (options.auth === "token") {
+  auth = { token: process.env.BIG_BRAIN_MCP_TOKEN ?? "" };
+} else if (options.auth === "cloudflare-access") {
+  if (!options.accessTeamDomain || !options.accessAud) {
+    console.error("--auth cloudflare-access needs --access-team-domain and --access-aud");
+    process.exit(1);
+  }
+  auth = {
+    cloudflareAccess: { teamDomain: options.accessTeamDomain, audience: options.accessAud },
+  };
+} else {
+  console.error(`Invalid --auth: ${options.auth} (want token or cloudflare-access)`);
+  process.exit(1);
+}
 const splitList = (value?: string) =>
   value
     ?.split(",")
@@ -51,7 +83,7 @@ try {
   const dir = resolveVault(options.vault);
   const vault = new Vault(dir);
   const app = createRemoteMcpApp(vault, {
-    token,
+    ...auth,
     host: options.host,
     allowedHosts,
     allowedOrigins,
@@ -61,7 +93,9 @@ try {
       console.error(error.message);
       return process.exit(1);
     }
-    console.error(`big-brain remote MCP: http://${options.host}:${port}/mcp`);
+    console.error(
+      `big-brain remote MCP: http://${options.host}:${port}/mcp (auth: ${options.auth})`,
+    );
     console.error(`vault at ${dir} (${vault.notes().length} notes)`);
   });
 

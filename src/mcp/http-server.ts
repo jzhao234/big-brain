@@ -9,6 +9,7 @@ import {
 } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import express, { type NextFunction, type Request, type Response } from "express";
+import { createRemoteJWKSet, type JWTVerifyGetKey, errors as joseErrors, jwtVerify } from "jose";
 import type { Vault } from "../core/vault.js";
 import { buildServer } from "./server.js";
 
@@ -17,8 +18,38 @@ export const MAX_BODY_BYTES = 1024 * 1024;
 
 const LOCALHOST_BINDS = ["127.0.0.1", "localhost", "::1"];
 
+/**
+ * jose error codes that mean the assertion itself is bad (401). Anything else,
+ * such as Access's key set answering 404, timing out, or being unreachable, is
+ * our side failing (503). jose reports a non-200 key fetch as a plain
+ * JOSEError, so a list of fetch failures would miss it.
+ */
+const BAD_ASSERTION = new Set([
+  "ERR_JWS_INVALID",
+  "ERR_JWT_INVALID",
+  "ERR_JWT_EXPIRED",
+  "ERR_JWT_CLAIM_VALIDATION_FAILED",
+  "ERR_JWS_SIGNATURE_VERIFICATION_FAILED",
+  "ERR_JOSE_ALG_NOT_ALLOWED",
+  "ERR_JOSE_NOT_SUPPORTED",
+  "ERR_JWKS_NO_MATCHING_KEY",
+  "ERR_JWKS_MULTIPLE_MATCHING_KEYS",
+]);
+
+export interface CloudflareAccessOptions {
+  /** Team name (`myteam`) or team domain (`myteam.cloudflareaccess.com`). */
+  teamDomain: string;
+  /** The Access application's Audience (AUD) tag. */
+  audience: string;
+  /** Signing keys; defaults to the team's published keys. Tests pass a local set. */
+  keys?: JWTVerifyGetKey;
+}
+
 export interface RemoteMcpOptions {
-  token: string;
+  /** Static bearer token (at least 32 characters). Set this or `cloudflareAccess`. */
+  token?: string;
+  /** Accept only requests Cloudflare Access signed for this application. */
+  cloudflareAccess?: CloudflareAccessOptions;
   host?: string;
   allowedHosts?: string[];
   /**
@@ -55,6 +86,67 @@ class StaticTokenVerifier implements OAuthTokenVerifier {
 
 function jsonRpcError(res: Response, status: number, code: number, message: string): void {
   res.status(status).json({ jsonrpc: "2.0", error: { code, message }, id: null });
+}
+
+/**
+ * The issuer Access signs with, from the team name (`myteam`, as Zero Trust
+ * settings show it) or team domain (`myteam.cloudflareaccess.com`, with or
+ * without `https://`). Only a Cloudflare team domain is accepted: trusting
+ * keys from any other host, a typo included, would let that host sign in.
+ */
+function accessIssuer(teamDomain: string): string {
+  const team = /^(?:https:\/\/)?([a-z\d-]+)(?:\.cloudflareaccess\.com)?\/?$/i.exec(
+    teamDomain.trim(),
+  )?.[1];
+  if (!team) {
+    throw new Error(
+      `Invalid Cloudflare Access team domain (want <team> or <team>.cloudflareaccess.com): ${teamDomain}`,
+    );
+  }
+  return `https://${team.toLowerCase()}.cloudflareaccess.com`;
+}
+
+/**
+ * Accept only requests Cloudflare Access signed for this application. Access
+ * signs the user in at the edge (and runs the OAuth flow for MCP clients such
+ * as ChatGPT), then forwards each request with a signed JWT in
+ * Cf-Access-Jwt-Assertion. Checking it here means a request that reaches the
+ * listener without passing through Access is still refused.
+ */
+function requireCloudflareAccess(access: CloudflareAccessOptions) {
+  const issuer = accessIssuer(access.teamDomain);
+  const audience = access.audience.trim();
+  if (!audience) throw new Error("Cloudflare Access needs the application's AUD tag");
+  const keys = access.keys ?? createRemoteJWKSet(new URL("/cdn-cgi/access/certs", issuer));
+
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const assertion = req.headers["cf-access-jwt-assertion"];
+    if (typeof assertion !== "string" || assertion === "") {
+      jsonRpcError(res, 401, -32000, "Missing Cloudflare Access assertion");
+      return;
+    }
+    try {
+      // Access signs with RS256; pinning it rules out algorithm-confusion tricks.
+      // A minute's leeway absorbs clock skew between Cloudflare and this host.
+      await jwtVerify(assertion, keys, {
+        issuer,
+        audience,
+        algorithms: ["RS256"],
+        requiredClaims: ["exp"],
+        clockTolerance: 60,
+      });
+    } catch (error) {
+      if (error instanceof joseErrors.JOSEError && BAD_ASSERTION.has(error.code)) {
+        console.error(`Cloudflare Access assertion rejected: ${error.code}`);
+        jsonRpcError(res, 401, -32000, "Invalid Cloudflare Access assertion");
+      } else {
+        console.error("Could not load Cloudflare Access signing keys:", error);
+        jsonRpcError(res, 503, -32000, "Cloudflare Access signing keys unavailable");
+      }
+      return;
+    }
+    next();
+  };
 }
 
 /** Normalize configured origins so `https://Brain.example.com:443/` matches the browser's form. */
@@ -128,9 +220,16 @@ function bodyErrorHandler(limit: number) {
 
 /** Build an authenticated, stateless Streamable HTTP MCP application. */
 export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
-  if (options.token.length < 32) {
+  const { token = "", cloudflareAccess } = options;
+  if (token && cloudflareAccess) {
+    throw new Error("Choose one way to authenticate: a static token or Cloudflare Access");
+  }
+  if (!cloudflareAccess && token.length < 32) {
     throw new Error("BIG_BRAIN_MCP_TOKEN must be at least 32 characters for the remote MCP server");
   }
+  const requireAuth = cloudflareAccess
+    ? requireCloudflareAccess(cloudflareAccess)
+    : requireBearerAuth({ verifier: new StaticTokenVerifier(token) });
   const host = options.host ?? "127.0.0.1";
   const allowedOrigins = normalizeOrigins(options.allowedOrigins ?? []);
   const maxBodyBytes = options.maxBodyBytes ?? MAX_BODY_BYTES;
@@ -152,7 +251,7 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
   // Order matters: reject foreign origins and missing/invalid tokens before
   // spending any work parsing an attacker-supplied body.
   app.use("/mcp", originValidation(allowedOrigins));
-  app.use("/mcp", requireBearerAuth({ verifier: new StaticTokenVerifier(options.token) }));
+  app.use("/mcp", requireAuth);
   app.use("/mcp", express.json({ limit: maxBodyBytes }));
 
   app.post("/mcp", async (req: Request, res: Response) => {

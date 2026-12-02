@@ -1,14 +1,24 @@
 import { once } from "node:events";
 import fs from "node:fs";
-import type { Server } from "node:http";
+import { type AddressInfo, createServer, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterEach, describe, expect, it } from "vitest";
+import {
+  createLocalJWKSet,
+  createRemoteJWKSet,
+  exportJWK,
+  generateKeyPair,
+  type JSONWebKeySet,
+  type JWTPayload,
+  type JWTVerifyGetKey,
+  SignJWT,
+} from "jose";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { initVault } from "../src/core/scaffold.js";
 import { Vault } from "../src/core/vault.js";
-import { createRemoteMcpApp } from "../src/mcp/http-server.js";
+import { createRemoteMcpApp, type RemoteMcpOptions } from "../src/mcp/http-server.js";
 
 let dir: string | undefined;
 let httpServer: Server | undefined;
@@ -19,9 +29,13 @@ async function startServer(
   token = testToken,
   options: { allowedHosts?: string[]; allowedOrigins?: string[]; maxBodyBytes?: number } = {},
 ): Promise<URL> {
+  return listen({ token, ...options });
+}
+
+async function listen(options: RemoteMcpOptions): Promise<URL> {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-mcp-http-"));
   initVault(dir, { name: "Remote Test" });
-  const app = createRemoteMcpApp(new Vault(dir), { token, ...options });
+  const app = createRemoteMcpApp(new Vault(dir), options);
   httpServer = app.listen(0, "127.0.0.1");
   await once(httpServer, "listening");
   const address = httpServer.address();
@@ -32,13 +46,14 @@ async function startServer(
 /** POST a raw body to the MCP endpoint (ping by default). */
 function post(
   endpoint: URL,
-  opts: { token?: string; origin?: string; body?: string } = {},
+  opts: { token?: string; assertion?: string; origin?: string; body?: string } = {},
 ): Promise<globalThis.Response> {
   const headers: Record<string, string> = {
     accept: "application/json, text/event-stream",
     "content-type": "application/json",
   };
   if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+  if (opts.assertion) headers["cf-access-jwt-assertion"] = opts.assertion;
   if (opts.origin) headers.origin = opts.origin;
   return fetch(endpoint, {
     method: "POST",
@@ -48,6 +63,7 @@ function post(
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await client?.close();
   client = undefined;
   if (httpServer) {
@@ -225,5 +241,217 @@ describe("remote MCP server", () => {
     );
     const overview = await client.callTool({ name: "brain_overview", arguments: {} });
     expect(JSON.stringify(overview.content)).toContain("Remote Test");
+  });
+});
+
+describe("remote MCP server behind Cloudflare Access", () => {
+  const issuer = "https://bb-test.cloudflareaccess.com";
+  const audience = "test-application-aud-tag";
+  let signingKey: CryptoKey;
+  let publicKeys: JSONWebKeySet;
+  let accessKeys: ReturnType<typeof createLocalJWKSet>;
+
+  beforeAll(async () => {
+    const pair = await generateKeyPair("RS256");
+    signingKey = pair.privateKey;
+    const jwk = { ...(await exportJWK(pair.publicKey)), kid: "access-key", alg: "RS256" };
+    publicKeys = { keys: [jwk] };
+    accessKeys = createLocalJWKSet(publicKeys);
+  });
+
+  /** A JWT shaped like the one Access forwards in Cf-Access-Jwt-Assertion. */
+  function assertion(
+    claims: JWTPayload = {},
+    sign: { key?: CryptoKey | Uint8Array; alg?: string } = {},
+  ): Promise<string> {
+    const now = Math.floor(Date.now() / 1000);
+    return new SignJWT({
+      email: "owner@example.com",
+      type: "app",
+      iss: issuer,
+      aud: [audience],
+      iat: now,
+      exp: now + 300,
+      ...claims,
+    })
+      .setProtectedHeader({ alg: sign.alg ?? "RS256", kid: "access-key" })
+      .sign(sign.key ?? signingKey);
+  }
+
+  const startAccessServer = () =>
+    // The team domain without a scheme is how the Zero Trust dashboard shows it.
+    listen({
+      cloudflareAccess: { teamDomain: "bb-test.cloudflareaccess.com", audience, keys: accessKeys },
+    });
+
+  it("serves MCP to requests Access signed for this application", async () => {
+    const endpoint = await startAccessServer();
+    client = new Client({ name: "remote-test", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(endpoint, {
+      requestInit: { headers: { "cf-access-jwt-assertion": await assertion() } },
+    });
+
+    await client.connect(transport);
+    const { tools } = await client.listTools();
+
+    expect(tools.map((tool) => tool.name)).toContain("search_notes");
+  });
+
+  it("takes the team name alone, as Zero Trust settings show it", async () => {
+    const endpoint = await listen({
+      cloudflareAccess: { teamDomain: "bb-test", audience, keys: accessKeys },
+    });
+    expect((await post(endpoint, { assertion: await assertion() })).status).toBe(200);
+  });
+
+  it("refuses requests without a valid Access assertion", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const endpoint = await startAccessServer();
+    const other = await generateKeyPair("RS256");
+    // Each case with the reason it is refused (undefined: no assertion to check).
+    const cases: Record<string, [Promise<string | undefined>, string | undefined]> = {
+      missing: [Promise.resolve(undefined), undefined],
+      "for another application": [
+        assertion({ aud: "another-application" }),
+        "ERR_JWT_CLAIM_VALIDATION_FAILED",
+      ],
+      "from another team": [
+        assertion({ iss: "https://evil.cloudflareaccess.com" }),
+        "ERR_JWT_CLAIM_VALIDATION_FAILED",
+      ],
+      expired: [assertion({ exp: Math.floor(Date.now() / 1000) - 600 }), "ERR_JWT_EXPIRED"],
+      "signed with another key": [
+        assertion({}, { key: other.privateKey }),
+        "ERR_JWS_SIGNATURE_VERIFICATION_FAILED",
+      ],
+      "signed with a shared secret": [
+        assertion(
+          {},
+          { alg: "HS256", key: new TextEncoder().encode("a-shared-secret-of-32-characters!") },
+        ),
+        "ERR_JOSE_ALG_NOT_ALLOWED",
+      ],
+      "not a JWT": [Promise.resolve("not-a-jwt"), "ERR_JWS_INVALID"],
+    };
+
+    for (const [label, [pending, reason]] of Object.entries(cases)) {
+      logged.mockClear();
+      const response = await post(endpoint, { assertion: await pending });
+      expect(response.status, label).toBe(401);
+      if (reason) expect(logged, label).toHaveBeenCalledWith(expect.stringContaining(reason));
+      else expect(logged, label).not.toHaveBeenCalled();
+    }
+    // No expiry would make a leaked assertion good forever.
+    const noExpiry = await new SignJWT({
+      iss: issuer,
+      aud: [audience],
+      iat: Math.floor(Date.now() / 1000),
+    })
+      .setProtectedHeader({ alg: "RS256", kid: "access-key" })
+      .sign(signingKey);
+    logged.mockClear();
+    expect((await post(endpoint, { assertion: noExpiry })).status, "no exp").toBe(401);
+    expect(logged).toHaveBeenCalledWith(expect.stringContaining("ERR_JWT_CLAIM_VALIDATION_FAILED"));
+    // The static token means nothing in this mode.
+    expect((await post(endpoint, { token: testToken })).status).toBe(401);
+  });
+
+  it("allows for a little clock skew between Cloudflare and this host", async () => {
+    const endpoint = await startAccessServer();
+    // Minted on a clock a few seconds ahead of ours: not valid "yet" by our clock.
+    const ahead = Math.floor(Date.now() / 1000) + 5;
+    const response = await post(endpoint, {
+      assertion: await assertion({ nbf: ahead, iat: ahead }),
+    });
+    expect(response.status).toBe(200);
+  });
+
+  it("loads the team's keys from Cloudflare's published certs URL", async () => {
+    const realFetch = globalThis.fetch;
+    const requested: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!url.startsWith(issuer)) return realFetch(input, init);
+      requested.push(url);
+      return Promise.resolve(Response.json(publicKeys));
+    });
+    // No keys option: the production key source, as `big-brain mcp-http` builds it.
+    const endpoint = await listen({ cloudflareAccess: { teamDomain: "bb-test", audience } });
+
+    expect((await post(endpoint, { assertion: await assertion() })).status).toBe(200);
+    expect(requested).toEqual([`${issuer}/cdn-cgi/access/certs`]);
+  });
+
+  it("fetches Access's published keys, and answers 503 while they can't be loaded", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    // Stands in for https://<team>.cloudflareaccess.com/cdn-cgi/access/certs.
+    const certs = createServer((req, res) => {
+      if (req.url !== "/cdn-cgi/access/certs") {
+        res.writeHead(404).end("not found"); // what Cloudflare answers for an unknown team
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(publicKeys));
+    });
+    certs.listen(0, "127.0.0.1");
+    await once(certs, "listening");
+    const { port } = certs.address() as AddressInfo;
+    const remoteKeys = (pathname: string) =>
+      createRemoteJWKSet(new URL(`http://127.0.0.1:${port}${pathname}`));
+    let keys: JWTVerifyGetKey = remoteKeys("/cdn-cgi/access/certs");
+    const endpoint = await listen({
+      cloudflareAccess: {
+        teamDomain: issuer,
+        audience,
+        keys: (header, token) => keys(header, token),
+      },
+    });
+    const status = async () => (await post(endpoint, { assertion: await assertion() })).status;
+
+    try {
+      expect(await status()).toBe(200);
+
+      keys = remoteKeys("/missing");
+      expect(await status()).toBe(503);
+
+      keys = async () => {
+        throw new TypeError("fetch failed");
+      };
+      expect(await status()).toBe(503);
+      expect(logged).toHaveBeenCalledWith(
+        "Could not load Cloudflare Access signing keys:",
+        expect.anything(),
+      );
+    } finally {
+      certs.close();
+    }
+  });
+
+  it("rejects an Access setup it can't verify at startup", () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "bb-mcp-http-config-"));
+    try {
+      initVault(temp, { name: "Remote Test" });
+      const start = (options: RemoteMcpOptions) => () =>
+        createRemoteMcpApp(new Vault(temp), options);
+      const access = { teamDomain: issuer, audience, keys: accessKeys };
+
+      expect(start({ token: testToken, cloudflareAccess: access })).toThrow("Choose one");
+      for (const teamDomain of [
+        "http://bb-test.cloudflareaccess.com",
+        `${issuer}/path`,
+        "https://user:secret@bb-test.cloudflareaccess.com",
+        `${issuer}:8443`,
+        "https://bb-test.cloudflareaccess.com.attacker.example",
+        "https://bb-test.cloudflareaccess.co",
+        "",
+      ]) {
+        expect(start({ cloudflareAccess: { ...access, teamDomain } }), teamDomain).toThrow(
+          "team domain",
+        );
+      }
+      expect(start({ cloudflareAccess: { ...access, audience: " " } })).toThrow("AUD tag");
+      expect(start({ cloudflareAccess: { ...access, teamDomain: ` ${issuer}/ ` } })).not.toThrow();
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
   });
 });
