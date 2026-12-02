@@ -34,6 +34,50 @@ describe("MCP lookups", () => {
     return client;
   }
 
+  it("hints which tools only read, so clients confirm only the writes", async () => {
+    const client = await connect();
+    const { tools } = await client.listTools();
+    const readOnly = tools
+      .filter((t) => t.annotations?.readOnlyHint)
+      .map((t) => t.name)
+      .sort();
+    expect(readOnly).toEqual([
+      "brain_overview",
+      "list_notes",
+      "list_projects",
+      "list_tags",
+      "list_tasks",
+      "note_links",
+      "read_note",
+      "related_notes",
+      "search_notes",
+      "vault_health",
+    ]);
+    for (const tool of tools) {
+      // Explicit on every tool: an unannotated tool counts as an open-world write.
+      expect(tool.annotations?.readOnlyHint, tool.name).toBeTypeOf("boolean");
+      expect(tool.annotations?.openWorldHint, tool.name).toBe(false);
+      if (!tool.annotations?.readOnlyHint) {
+        expect(tool.annotations?.destructiveHint, tool.name).toBeTypeOf("boolean");
+      }
+    }
+    const additive = tools
+      .filter((t) => t.annotations?.destructiveHint === false)
+      .map((t) => t.name)
+      .sort();
+    // create_note is missing: overwrite: true replaces an existing note.
+    expect(additive).toEqual([
+      "add_task",
+      "append_note",
+      "capture",
+      "create_project",
+      "daily_log",
+      "daily_note",
+    ]);
+    expect(tools.filter((t) => t.annotations?.idempotentHint)).toEqual([]);
+    await client.close();
+  });
+
   it("flags a missing note as a tool error", async () => {
     const client = await connect();
     for (const name of ["read_note", "note_links"]) {
