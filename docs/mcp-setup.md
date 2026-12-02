@@ -74,6 +74,9 @@ Configuration:
 | `BIG_BRAIN_MCP_PORT` | `--port` | `3333` |
 | `BIG_BRAIN_MCP_ALLOWED_HOSTS` | `--allowed-hosts` | Localhost-only Host check when bound to localhost; none (with a warning) on other addresses |
 | `BIG_BRAIN_MCP_ALLOWED_ORIGINS` | `--allowed-origins` | Empty (browser origins refused) |
+| `BIG_BRAIN_MCP_AUTH` | `--auth` | `token`; `cloudflare-access` is [below](#behind-cloudflare-access-chatgpt) |
+| `BIG_BRAIN_MCP_ACCESS_TEAM_DOMAIN` | `--access-team-domain` | None; required for `cloudflare-access` |
+| `BIG_BRAIN_MCP_ACCESS_AUD` | `--access-aud` | None; required for `cloudflare-access` |
 
 The allowed-host value is a comma-separated list, such as `brain.example.com,localhost,127.0.0.1`. Set it to the hostname clients send through your reverse proxy.
 The allowed-origins value is a comma-separated list of origins, such as `https://claude.ai`. Each entry is normalized to `scheme://host[:port]` at startup (an invalid entry stops the server), then compared exactly with the browser's `Origin` header. Only `http(s)` origins are accepted. Allowlisted origins get CORS headers, and their preflight `OPTIONS` requests are answered without a token.
@@ -86,13 +89,33 @@ For anything beyond local testing:
 2. Terminate HTTPS at a trusted reverse proxy or secure tunnel on the same machine.
 3. Forward only the MCP endpoint and preserve the `Authorization` header.
 4. Configure the external hostname with `--allowed-hosts`.
-5. Add an OAuth-capable gateway before connecting a browser product that requires MCP OAuth.
+5. Add an OAuth-capable gateway before connecting a browser product that requires MCP OAuth, such as [Cloudflare Access](#behind-cloudflare-access-chatgpt).
 
-Do not expose the listener directly to the public internet. The bearer-token transport is a secure foundation for self-hosting and automated clients, but it is not yet the complete OAuth 2.1 flow expected by every hosted LLM connector.
+Do not expose the listener directly to the public internet. The bearer-token transport is a secure foundation for self-hosting and automated clients, but it is not the OAuth 2.1 flow hosted LLM connectors expect.
+
+### Behind Cloudflare Access (ChatGPT)
+
+Hosted connectors such as ChatGPT's custom MCP servers sign in with OAuth and have nowhere to put a static token. Cloudflare Access can run that OAuth flow for you: it signs you in at Cloudflare's edge, then forwards each request to Big Brain with a JWT it signed in the `Cf-Access-Jwt-Assertion` header. With `--auth cloudflare-access`, Big Brain checks that JWT on every request (signature against your team's published keys, issuer, and your application's AUD tag) instead of a bearer token, so a request that reaches the listener without passing through Access is refused.
+
+1. Run a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/) on the same machine that routes your hostname (say `brain.example.com`) to `http://127.0.0.1:3333`. No port is opened to the internet.
+2. In Cloudflare Zero Trust, add a self-hosted Access application for that hostname, with a policy that allows only you. Under its advanced settings, turn on [Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/), which lets MCP clients sign in through Access. Copy the application's Audience (AUD) tag.
+3. Start Big Brain with your team domain and that tag:
+
+   ```bash
+   big-brain mcp-http --vault ~/brain \
+     --auth cloudflare-access \
+     --access-team-domain myteam.cloudflareaccess.com \
+     --access-aud <AUD tag> \
+     --allowed-hosts brain.example.com
+   ```
+
+4. In the client, add `https://brain.example.com/mcp` as a custom MCP server with OAuth, and sign in when Access asks.
+
+`--access-team-domain` takes the team name (`myteam`) or the team domain. Big Brain fetches your team's signing keys from `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` and caches them. A request with a missing, invalid or expired JWT gets 401 (a minute's leeway allows for clock skew); if the keys can't be fetched, requests get 503 until they can. `BIG_BRAIN_MCP_TOKEN` is not used in this mode. Access only guards traffic that passes through Cloudflare, so the JWT check is what stops a request that reaches the listener some other way; Cloudflare recommends turning on Managed OAuth only for servers that check it.
 
 ## ChatGPT / OpenAI
 
-ChatGPT's connector system and the OpenAI Agents SDK both speak MCP. Local stdio needs a bridge; the built-in HTTP endpoint can supply the transport, but hosted connectors that require OAuth still need an OAuth-capable gateway. Once connected, paste `prompts/agent-instructions.md` into Custom Instructions.
+ChatGPT's connector system and the OpenAI Agents SDK both speak MCP. Local stdio needs a bridge; ChatGPT's custom MCP servers connect to the HTTP endpoint through an OAuth gateway, such as [Cloudflare Access](#behind-cloudflare-access-chatgpt). Once connected, paste `prompts/agent-instructions.md` into Custom Instructions.
 
 ## Anything else
 
