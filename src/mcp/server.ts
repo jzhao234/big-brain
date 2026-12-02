@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getDailyNote, logToDaily } from "../core/daily.js";
 import { runDoctor } from "../core/doctor.js";
@@ -11,6 +12,24 @@ import type { Note } from "../core/types.js";
 import { nowStamp, todayISO, toLF } from "../core/util.js";
 import type { Vault } from "../core/vault.js";
 import { VERSION } from "../core/version.js";
+
+/*
+ * Tool hints (MCP annotations). Clients use them to decide what needs the
+ * user's confirmation: ChatGPT treats any tool without readOnlyHint as a write.
+ * Every tool stays inside the vault, so none is open-world. Spec defaults are
+ * the cautious ones (destructive, not idempotent), so a hint here only relaxes
+ * a default when it is plainly true. None claims idempotent: notes resolve by
+ * title, so a retried rename or rewrite can land on a different note.
+ */
+const READS: ToolAnnotations = { readOnlyHint: true, openWorldHint: false };
+/** Writes that only add: a new note, task, or appended text. */
+const ADDS: ToolAnnotations = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+/** Writes that change or move what is already there. */
+const CHANGES: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  openWorldHint: false,
+};
 
 function text(s: string) {
   return { content: [{ type: "text" as const, text: s }] };
@@ -85,6 +104,7 @@ export function buildServer(vault: Vault): McpServer {
     "brain_overview",
     {
       title: "Vault overview",
+      annotations: READS,
       description:
         "Orient yourself in the user's second brain: active projects with next tasks, overdue and upcoming tasks, unprocessed inbox items, and recently touched notes. Call this at the start of a session or when asked 'what am I working on?'.",
       inputSchema: {},
@@ -96,6 +116,7 @@ export function buildServer(vault: Vault): McpServer {
     "search_notes",
     {
       title: "Search notes",
+      annotations: READS,
       description:
         "Search the vault: full-text (titles boosted, fuzzy + prefix matching), fused with local semantic search when the vault has embeddings enabled. Filter by type (note/project/daily/person/reference/area), tag, folder prefix, or frontmatter status.",
       inputSchema: {
@@ -120,6 +141,7 @@ export function buildServer(vault: Vault): McpServer {
     "related_notes",
     {
       title: "Related notes",
+      annotations: READS,
       description:
         "Find notes related to a given note, with reasons: direct links, shared link-neighbors, shared (rarity-weighted) tags, unlinked title mentions, and semantic similarity when embeddings are enabled. Use to pull surrounding context before working on a topic, or to find where a new note should link.",
       inputSchema: {
@@ -137,6 +159,7 @@ export function buildServer(vault: Vault): McpServer {
     "read_note",
     {
       title: "Read a note",
+      annotations: READS,
       description:
         "Read a note by path, title, alias, or filename (case-insensitive). Returns frontmatter and full body.",
       inputSchema: { ref: z.string().describe("Path like 'projects/Foo.md', or a title/alias") },
@@ -153,6 +176,7 @@ export function buildServer(vault: Vault): McpServer {
     "create_note",
     {
       title: "Create a note",
+      annotations: CHANGES, // overwrite: true replaces a note
       description:
         "Create a markdown note. type decides the default folder (note→notes/, project→projects/, person→people/, reference→reference/, area→areas/, inbox→inbox/; any other type→notes/); folder overrides it. Use [[wikilinks]] in the body to connect it to related notes — always link generously.",
       inputSchema: {
@@ -190,6 +214,7 @@ export function buildServer(vault: Vault): McpServer {
     "append_note",
     {
       title: "Append to a note",
+      annotations: ADDS,
       description:
         "Append markdown to a note, optionally under a specific heading (created at the end if missing). The safe default way to add content without overwriting anything.",
       inputSchema: {
@@ -209,6 +234,7 @@ export function buildServer(vault: Vault): McpServer {
     "update_frontmatter",
     {
       title: "Update note frontmatter",
+      annotations: CHANGES,
       description:
         "Merge keys into a note's YAML frontmatter (set a key to null to remove it). Use for status, priority, due, area, tags, aliases.",
       inputSchema: {
@@ -227,6 +253,7 @@ export function buildServer(vault: Vault): McpServer {
     "edit_note",
     {
       title: "Edit a passage in a note",
+      annotations: CHANGES,
       description:
         "Replace one exact passage of a note's body with new text; the rest of the note stays as it was. old_text must appear exactly once (copy it from read_note, with enough surrounding words to be unique) unless replace_all is set. The safe way to correct or update existing text, in a note of any size; prefer it to replace_note_body.",
       inputSchema: {
@@ -252,6 +279,7 @@ export function buildServer(vault: Vault): McpServer {
     "replace_note_body",
     {
       title: "Replace a note's body",
+      annotations: CHANGES,
       description:
         "Rewrite a note's entire body (frontmatter preserved). Prefer append_note for additions and edit_note for changing existing text; use this only for deliberate rewrites/reorganizations.",
       inputSchema: {
@@ -270,6 +298,7 @@ export function buildServer(vault: Vault): McpServer {
     "archive_note",
     {
       title: "Archive a note",
+      annotations: CHANGES,
       description:
         "Move a note into the archive folder (the non-destructive alternative to deletion). Archived notes are excluded from search and listings by default.",
       inputSchema: { ref: z.string().describe("Note path, title, or alias") },
@@ -285,6 +314,7 @@ export function buildServer(vault: Vault): McpServer {
     "capture",
     {
       title: "Capture to inbox",
+      annotations: ADDS,
       description:
         "Quick-capture a thought, link, or piece of information into the inbox for later processing. Use when something is worth keeping but you don't yet know where it belongs.",
       inputSchema: {
@@ -310,6 +340,7 @@ export function buildServer(vault: Vault): McpServer {
     "daily_note",
     {
       title: "Get or create the daily note",
+      annotations: ADDS,
       description:
         "Return today's daily note (or a specific date's), creating it from the daily template if needed.",
       inputSchema: {
@@ -327,6 +358,7 @@ export function buildServer(vault: Vault): McpServer {
     "daily_log",
     {
       title: "Log to the daily note",
+      annotations: ADDS,
       description:
         "Append a timestamped entry to today's daily note Log section. Use to record decisions, progress, and events as they happen — this builds the user's work journal.",
       inputSchema: { text: z.string().describe("What happened / what was decided") },
@@ -342,6 +374,7 @@ export function buildServer(vault: Vault): McpServer {
     "list_notes",
     {
       title: "List notes",
+      annotations: READS,
       description:
         "List notes by folder, type, or tag, most recently modified first. Use for browsing; use search_notes for content queries.",
       inputSchema: {
@@ -371,6 +404,7 @@ export function buildServer(vault: Vault): McpServer {
     "note_links",
     {
       title: "Note connections",
+      annotations: READS,
       description:
         "Show a note's graph neighborhood: outgoing wikilinks (resolved and broken) and backlinks from other notes. Use to explore context around a topic.",
       inputSchema: { ref: z.string().describe("Note path, title, or alias") },
@@ -392,6 +426,7 @@ export function buildServer(vault: Vault): McpServer {
     "list_tags",
     {
       title: "List tags",
+      annotations: READS,
       description: "All tags in the vault with usage counts, most used first.",
       inputSchema: {},
     },
@@ -402,6 +437,7 @@ export function buildServer(vault: Vault): McpServer {
     "list_projects",
     {
       title: "List projects",
+      annotations: READS,
       description:
         "List projects with status, open/done task counts, and next tasks. Statuses: idea, active, paused, done, dropped.",
       inputSchema: {
@@ -428,6 +464,7 @@ export function buildServer(vault: Vault): McpServer {
     "create_project",
     {
       title: "Create a project",
+      annotations: ADDS,
       description:
         "Create a project note (Goal/Tasks/Notes/Log sections) with status frontmatter. Projects are the unit of ongoing work; link related notes to them with [[wikilinks]].",
       inputSchema: {
@@ -463,6 +500,7 @@ export function buildServer(vault: Vault): McpServer {
     "set_project_status",
     {
       title: "Set project status",
+      annotations: CHANGES,
       description:
         "Change a project's status (idea/active/paused/done/dropped). 'done' stamps a completion date.",
       inputSchema: {
@@ -481,6 +519,7 @@ export function buildServer(vault: Vault): McpServer {
     "list_tasks",
     {
       title: "List tasks",
+      annotations: READS,
       description:
         "List checkbox tasks across the vault, sorted by due date then priority. Filter by status (open/done/all), project, tag, or dueBy date.",
       inputSchema: {
@@ -501,6 +540,7 @@ export function buildServer(vault: Vault): McpServer {
     "add_task",
     {
       title: "Add a task",
+      annotations: ADDS,
       description:
         "Add a checkbox task to a project's Tasks section (or today's daily note if no note given). Supports due date and priority.",
       inputSchema: {
@@ -529,6 +569,7 @@ export function buildServer(vault: Vault): McpServer {
     "complete_task",
     {
       title: "Complete a task",
+      annotations: CHANGES,
       description:
         "Mark a task done by id (from list_tasks) or by a unique text fragment. Stamps today's date.",
       inputSchema: { task: z.string().describe("Task id or unique text fragment") },
@@ -544,6 +585,7 @@ export function buildServer(vault: Vault): McpServer {
     "update_task",
     {
       title: "Update a task",
+      annotations: CHANGES,
       description:
         "Edit one task in place: reschedule (due), reprioritize, reword, reopen, or cancel — without rewriting the note. Matches by id (from list_tasks) or a unique text fragment, including done and cancelled tasks. Use complete_task to finish a task.",
       inputSchema: {
@@ -581,6 +623,7 @@ export function buildServer(vault: Vault): McpServer {
     "vault_health",
     {
       title: "Vault health check",
+      annotations: READS,
       description:
         "Lint the vault: broken wikilinks, duplicate titles, stale active projects, overdue tasks, orphan notes, inbox pileup. Use during reviews.",
       inputSchema: {},

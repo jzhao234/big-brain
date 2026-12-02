@@ -2,6 +2,12 @@
 
 All notable changes to big-brain. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) (below 1.0, a minor version may change behavior).
 
+## Unreleased
+
+### Added
+
+- Every MCP tool declares tool hints (MCP annotations): the 10 tools that only read (`brain_overview`, `search_notes`, `read_note`, `list_notes`, `list_projects`, `list_tasks`, `list_tags`, `note_links`, `related_notes`, `vault_health`) are marked read-only, writes say whether they only add (a new note, task or line) or can change what is there (`create_note` among them, since `overwrite` replaces a note), and no tool reaches outside the vault. Clients use the hints to decide what needs your confirmation: ChatGPT treats any tool without them as a write, so before this it asked before every search.
+
 ## 0.5.0 (2026-11-23)
 
 ### Added
