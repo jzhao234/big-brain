@@ -344,6 +344,8 @@ Notes are markdown + YAML frontmatter (`type`, `tags`, `status`, `due`…). Task
 
 Plus three MCP prompts: `orient`, `weekly-review`, `process-inbox`.
 
+Every client also gets short server instructions when it connects: read the vault before answering about your work, and save decisions, progress, action items and durable facts as they come up, without being asked, following the vault's own `AGENTS.md` or `CLAUDE.md` when it has one. Clients that pass server instructions to the model (Claude Code does) use the brain proactively with no setup; for one that doesn't, paste [prompts/agent-instructions.md](prompts/agent-instructions.md) into its custom instructions.
+
 ## CLI
 
 ```

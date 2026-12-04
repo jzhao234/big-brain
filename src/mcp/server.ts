@@ -31,6 +31,24 @@ const CHANGES: ToolAnnotations = {
   openWorldHint: false,
 };
 
+/*
+ * Sent to every client when it connects (the MCP `instructions` field), so an
+ * assistant with no setup of its own (a browser chat with empty custom
+ * instructions) still knows to read before answering and to save as it goes.
+ * Tool descriptions say what each tool does; this says when to reach for them.
+ */
+export const SERVER_INSTRUCTIONS = `big-brain is the user's second brain: a markdown vault that their AI assistants share as long-term memory. Use it that way, not only when asked.
+
+Read first. When the conversation touches the user's projects, work, people, plans or past decisions, call brain_overview or search_notes before answering, and trust what the vault says over your assumptions.
+
+Save as you go, without waiting to be asked, whenever something worth remembering comes up:
+- A decision, progress, or something that broke: one line "- YYYY-MM-DD: what happened" with append_note under the owning note's "Log" heading, or daily_log when no note owns it.
+- Worth keeping but no clear home yet: capture.
+- A new action item: add_task on the note it belongs to.
+- A durable fact (how something works, a person's role, a preference): create_note, linked to related notes with [[wikilinks]].
+
+Before your first write in a conversation, check for the vault's own rules (read_note "AGENTS.md", or "CLAUDE.md") and follow them over these defaults. Prefer adding over rewriting; fix one passage with edit_note. Skip small talk and what the vault already says, never store secrets or credentials, and after saving tell the user in one line what you saved and where.`;
+
 function text(s: string) {
   return { content: [{ type: "text" as const, text: s }] };
 }
@@ -94,7 +112,10 @@ function taskRow(t: {
  * another agent) are always visible.
  */
 export function buildServer(vault: Vault): McpServer {
-  const server = new McpServer({ name: "big-brain", version: VERSION });
+  const server = new McpServer(
+    { name: "big-brain", version: VERSION },
+    { instructions: SERVER_INSTRUCTIONS },
+  );
   const fresh = <T>(fn: () => T): T => {
     vault.refresh();
     return fn();

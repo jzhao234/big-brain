@@ -34,6 +34,20 @@ describe("MCP lookups", () => {
     return client;
   }
 
+  it("tells every client to read first and save as it goes, naming only real tools", async () => {
+    const client = await connect();
+    const instructions = client.getInstructions() ?? "";
+    expect(instructions).toContain("Read first.");
+    expect(instructions).toContain("Save as you go, without waiting to be asked");
+    expect(instructions).toContain("never store secrets");
+    const { tools } = await client.listTools();
+    const names = new Set(tools.map((t) => t.name));
+    const named = [...new Set(instructions.match(/\b[a-z]+_[a-z_]+\b/g))];
+    expect(named.length).toBeGreaterThan(5);
+    expect(named.filter((n) => !names.has(n))).toEqual([]);
+    expect(names.has("capture")).toBe(true);
+  });
+
   it("hints which tools only read, so clients confirm only the writes", async () => {
     const client = await connect();
     const { tools } = await client.listTools();
