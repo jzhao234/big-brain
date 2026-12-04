@@ -28,6 +28,12 @@ import { getDailyNote, logToDaily } from "../core/daily.js";
 import { runDoctor } from "../core/doctor.js";
 import { createEmbeddingProvider, hybridSearch, SemanticIndex } from "../core/embeddings.js";
 import { parseFrontmatterAssignments } from "../core/frontmatter.js";
+import {
+  type GitHooksReport,
+  gitHooksPaths,
+  hasGitHooks,
+  installGitHooks,
+} from "../core/git-hooks.js";
 import { renderOverview, vaultOverview } from "../core/overview.js";
 import { createProject, listProjects, setProjectStatus } from "../core/projects.js";
 import { relatedNotes } from "../core/related.js";
@@ -907,6 +913,62 @@ function printAgentReport(report: InstallReport, verbose: boolean): number {
   return problems;
 }
 
+const HOOKS_PATH_MARKS: Record<GitHooksReport["hooksPath"]["action"], string> = {
+  ok: pc.green("✓"),
+  set: pc.green("+"),
+  skip: pc.dim("·"),
+  conflict: pc.red("!"),
+};
+
+/** The vault's git hooks (<agents>/git-hooks), in the same shape as an agent's report. */
+function printGitHooksReport(report: GitHooksReport, verbose: boolean): number {
+  let problems = 0;
+  let shown = 0;
+  const where = report.hooksDir ? ` ${pc.dim(`(${tilde(report.hooksDir)})`)}` : "";
+  console.log(pc.bold(`Git hooks${where}`));
+  for (const h of report.hooks) {
+    if (h.action === "conflict") problems++;
+    if (!verbose && h.action === "none") continue;
+    shown++;
+    const what =
+      h.action === "conflict" && h.reason
+        ? `${h.name}: ${h.reason}`
+        : h.action === "conflict"
+          ? `${h.name}: ${h.state === "other-link" ? "a link to somewhere else" : "an unmanaged hook"} is in the way (--replace backs it up and links the vault's)`
+          : h.action === "replace"
+            ? `${h.name}: back up what's there, then link`
+            : h.name;
+    console.log(`  ${LINK_MARKS[h.action] ?? " "} ${what}`);
+  }
+  const hp = report.hooksPath;
+  if (hp.action === "conflict") problems++;
+  if (verbose || hp.action !== "ok") {
+    shown++;
+    const what =
+      hp.action === "conflict"
+        ? `core.hooksPath: ${hp.reason}`
+        : hp.action === "set"
+          ? `core.hooksPath = ${hp.value} ${pc.dim("(global: every repository runs these hooks instead of its own .git/hooks)")}`
+          : hp.action === "skip"
+            ? "core.hooksPath left unset until a hook can be linked"
+            : `core.hooksPath = ${hp.value}`;
+    console.log(`  ${HOOKS_PATH_MARKS[hp.action]} ${what}`);
+  }
+  for (const name of report.stale) {
+    shown++;
+    const done = report.pruned.includes(name);
+    console.log(
+      `  ${pc.yellow(done ? "−" : "?")} ${name}: ${done ? "removed (vault copy is gone)" : "links to a vault hook that is gone (--prune removes it)"}`,
+    );
+  }
+  if (shown === 0) console.log(pc.dim("  ✓ everything in place"));
+  if (report.backupDir)
+    console.log(
+      pc.dim(`  Previous versions of replaced hooks saved to ${tilde(report.backupDir)}`),
+    );
+  return problems;
+}
+
 const RENDER_MARKS: Record<RenderAction, string> = {
   none: pc.green("✓"),
   write: pc.green("+"),
@@ -1010,6 +1072,10 @@ agents
           );
         }
       }
+      const hooks = gitHooksPaths(vault.dir, folder);
+      if (names.length === 0 && hasGitHooks(hooks)) {
+        printGitHooksReport(installGitHooks(hooks, { dryRun: true }), Boolean(opts.verbose));
+      }
     } catch (err) {
       fail(err);
     }
@@ -1017,7 +1083,9 @@ agents
 
 agents
   .command("install [agents...]")
-  .description("link each agent's setup from the vault (default: agents with a profile)")
+  .description(
+    "link each agent's setup from the vault (default: agents with a profile, and the vault's git hooks)",
+  )
   .option("-n, --dry-run", "show the plan, change nothing")
   .option(
     "--replace",
@@ -1034,7 +1102,10 @@ agents
         const vault = openVault();
         const folder = vault.config.folders.agents;
         const list = agentsFor(names, vault.dir, folder);
-        if (list.length === 0) {
+        // Naming agents installs just those; the git hooks come with a full install.
+        const hooks = gitHooksPaths(vault.dir, folder);
+        const withHooks = names.length === 0 && hasGitHooks(hooks);
+        if (list.length === 0 && !withHooks) {
           return console.log(
             pc.dim(
               `No agent profiles in ${folder}/ yet. Name an agent to install big-brain's own skills.`,
@@ -1049,6 +1120,9 @@ agents
             installAgent(agentPaths(vault.dir, folder, agent), opts),
             Boolean(opts.verbose),
           );
+        }
+        if (withHooks) {
+          problems += printGitHooksReport(installGitHooks(hooks, opts), Boolean(opts.verbose));
         }
         if (problems > 0) {
           console.log(pc.yellow(`\n${problems} item(s) left as is; see the ! lines above.`));
