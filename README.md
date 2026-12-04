@@ -214,6 +214,7 @@ agents/agy/instructions.md      -> ~/.gemini/config/AGENTS.md
 agents/agy/skills/<name>/       -> ~/.gemini/config/skills/<name>
 agents/agy/files/**             -> ~/.gemini/config/**
 agents/agy/settings.json        -> merged into ~/.gemini/antigravity-cli/settings.json
+agents/git-hooks/<hook>         -> ~/.config/git/hooks/<hook>  (git hooks for every repository; sets core.hooksPath)
 ```
 
 ```bash
@@ -233,6 +234,7 @@ How it stays safe:
 - **Plan first, then write, and roll back on failure.** Every link and settings change is validated before the first write; a refusal leaves the machine untouched, and if a step still fails midway the steps already done are undone (if even that fails, nothing is deleted and the error says where the originals are). Nothing is written through a symlinked folder, and a settings file kept as a symlink (e.g. in a dotfiles repo) stays a symlink. `--prune` removes links whose vault file was deleted.
 - **`save` refuses known secret and state files.** Whole settings files, `.credentials.json`, `auth.json`, `.env` files, history, sessions, caches and databases are refused; save individual settings with `--setting`. It doesn't inspect contents, so review the files and `--setting` values you save (an `env.API_KEY` setting would be copied as is).
 - **Codex hooks stay local.** Codex asks you to trust each hook on each machine, so hook registrations are not managed for Codex. Claude Code users: review new hooks with `/hooks`. Status warns when Codex's `AGENTS.override.md` overrides `AGENTS.md`.
+- **Git hooks apply to every repository.** Hooks in `agents/git-hooks/` (named after the hook: `pre-commit`, `pre-push`…, and executable) are linked into the folder the global `core.hooksPath` names, so every repository on the machine runs them, whichever person or agent commits. When `core.hooksPath` is unset, big-brain uses `~/.config/git/hooks` (under `$XDG_CONFIG_HOME` when set) and sets it, but only once a hook links. A relative `core.hooksPath` is reported, never changed. With `core.hooksPath` set, git skips each repository's own `.git/hooks`, so a hook here should run the repository's hook of the same name itself (`$(git rev-parse --git-common-dir)/hooks/<name>`). A repository that sets its own `core.hooksPath` (husky, lefthook) skips these hooks. They come with a full `agents install`, not when you name agents.
 - **Antigravity split layout.** agy keeps its customizations in `~/.gemini/config/` and its CLI settings next door in `~/.gemini/antigravity-cli/settings.json`, so big-brain links agy's instructions, skills, and files into `~/.gemini/config/` and merges `agents/agy/settings.json` into `~/.gemini/antigravity-cli/settings.json`; `mcp_config.json` and `config.json` are agy's own and never linked. Its `AGENTS.md` lives under `~/.gemini/config/` rather than `~/.gemini/GEMINI.md`, which the Gemini CLI also reads.
 
 ### One skill for every agent

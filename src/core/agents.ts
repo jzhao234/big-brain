@@ -391,7 +391,7 @@ export type LinkState =
   | "outdated" // bundled skill as big-brain copied it, and the package now has a newer one
   | "copy-differs"; // bundled skill edited here, or copied before big-brain recorded its copies
 
-function readLinkAbs(dst: string): string | null {
+export function readLinkAbs(dst: string): string | null {
   try {
     const target = fs.readlinkSync(dst);
     return path.resolve(path.dirname(dst), target);
@@ -1047,7 +1047,7 @@ function writeState(p: AgentPaths, state: AgentState): void {
  * and <stamp>/manifest.json (rewritten after every step, so a crash still
  * leaves a record) says where each item came from.
  */
-class Backup {
+export class Backup {
   readonly dir: string;
   private taken: { from: string; backup: string; mode: "move" | "copy" }[] = [];
   constructor(
