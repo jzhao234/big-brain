@@ -238,10 +238,10 @@ describe("web UI on the remote server", () => {
     keys = createLocalJWKSet(jwks);
   });
 
-  function assertion(email = "owner@example.com"): Promise<string> {
+  function assertion(): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
     return new SignJWT({
-      email,
+      email: "owner@example.com",
       type: "app",
       iss: "https://bb-ui.cloudflareaccess.com",
       aud: [audience],
@@ -275,20 +275,21 @@ describe("web UI on the remote server", () => {
     expect(JSON.parse(graph.body).nodes.length).toBeGreaterThan(0);
   });
 
-  it("limits each signed-in user's requests, not everyone's together", async () => {
+  it("limits each client's requests, before checking sign-in", async () => {
     const base = await listen(
-      createRemoteMcpApp(vault, { ...accessOptions(), uiRequestsPerMinute: 3 }),
+      createRemoteMcpApp(vault, { ...accessOptions(), requestsPerMinute: 3 }),
     );
-    const owner = { "cf-access-jwt-assertion": await assertion() };
-    const other = { "cf-access-jwt-assertion": await assertion("other@example.com") };
-    for (let i = 0; i < 3; i++) expect((await get(base, "/api/graph", owner)).status).toBe(200);
-    const limited = await get(base, "/api/graph", owner);
+    const signed = { "cf-access-jwt-assertion": await assertion() };
+    // Behind the tunnel every request comes from 127.0.0.1; Cloudflare names the client.
+    const a = { ...signed, "cf-connecting-ip": "203.0.113.1" };
+    const b = { ...signed, "cf-connecting-ip": "203.0.113.2" };
+    for (let i = 0; i < 3; i++) expect((await get(base, "/api/graph", a)).status).toBe(200);
+    const limited = await get(base, "/api/graph", a);
     expect(limited.status).toBe(429);
     expect(JSON.parse(limited.body).error).toMatch(/too many/i);
-    // Every request arrives from the same address, as behind a tunnel.
-    expect((await get(base, "/api/graph", other)).status).toBe(200);
-    // Unsigned requests are refused before they count.
-    expect((await get(base, "/api/graph")).status).toBe(401);
+    expect((await get(base, "/api/graph", b)).status).toBe(200);
+    // Unsigned requests count too, so bad assertions can't be tried without end.
+    expect((await get(base, "/", { "cf-connecting-ip": "203.0.113.1" })).status).toBe(429);
     expect((await get(base, "/health")).status).toBe(200);
   });
 

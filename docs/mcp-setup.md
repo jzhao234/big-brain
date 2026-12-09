@@ -62,6 +62,7 @@ Defaults:
 - Health check: `http://127.0.0.1:3333/health`
 - Authentication: `Authorization: Bearer <BIG_BRAIN_MCP_TOKEN>`; the token must be at least 32 characters or the server won't start. `/health` needs no token.
 - The bearer token is checked before parsing the JSON body. Authenticated request bodies are limited to 1 MB; larger ones receive HTTP 413 with a JSON-RPC error (an unauthenticated request is refused before its size matters).
+- Each client may send 600 requests a minute to `/mcp`, far more than an assistant's tool calls take; past that it gets HTTP 429 with a JSON-RPC error until the minute is up. Requests count before the token is checked, so wrong tokens can't be tried without end. A client is its connection's address; behind Cloudflare Access it is the address Cloudflare reports in `Cf-Connecting-IP`, since every request then arrives through the tunnel.
 - Stateless: each JSON-RPC request `POST`ed to `/mcp` gets a JSON response (a notification gets an empty 202). There are no sessions or server-sent event streams; `GET` and `DELETE` on `/mcp` return 405.
 - A port that's taken (or can't be bound) is reported and the process exits with status 1.
 - Requests without an `Origin` header (native MCP clients and curl) are allowed. Requests with an `Origin` must match an allowed origin exactly; the default list is empty, so browser-originated requests are refused until you configure it. This protects against DNS rebinding and cross-site requests as required by the MCP spec.
@@ -115,7 +116,7 @@ Hosted connectors such as ChatGPT's custom MCP servers sign in with OAuth and ha
 
 ### The web UI on the same hostname
 
-Add `--ui` to also serve the [web UI](../README.md#see-it-the-web-ui) at `/` on that hostname, signed in by the same Access application: open `https://brain.example.com/` in a browser, sign in, and browse. It needs `--auth cloudflare-access`, since a browser can't send the bearer token; the server refuses to start with `--ui` otherwise. Every page and API request needs a valid Access JWT, exactly like `/mcp`, and `/health` stays open. The UI only reads: its API offers the graph, one note by its exact path, and search. API answers are never cached (`Cache-Control: no-store`), and every page is served under a strict Content Security Policy. Each signed-in user may make 600 UI requests a minute, far more than browsing takes; past that the UI answers 429 until the minute is up.
+Add `--ui` to also serve the [web UI](../README.md#see-it-the-web-ui) at `/` on that hostname, signed in by the same Access application: open `https://brain.example.com/` in a browser, sign in, and browse. It needs `--auth cloudflare-access`, since a browser can't send the bearer token; the server refuses to start with `--ui` otherwise. Every page and API request needs a valid Access JWT, exactly like `/mcp`, and `/health` stays open. The UI only reads: its API offers the graph, one note by its exact path, and search. API answers are never cached (`Cache-Control: no-store`), and every page is served under a strict Content Security Policy. The UI has its own allowance of 600 requests a minute per client, counted like `/mcp`'s and far more than browsing takes.
 
 ## ChatGPT / OpenAI
 

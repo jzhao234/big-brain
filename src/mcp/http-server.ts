@@ -9,7 +9,7 @@ import {
 } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import express, { type NextFunction, type Request, type Response } from "express";
-import { rateLimit } from "express-rate-limit";
+import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import { createRemoteJWKSet, type JWTVerifyGetKey, errors as joseErrors, jwtVerify } from "jose";
 import type { Vault } from "../core/vault.js";
 import { buildServer } from "./server.js";
@@ -17,8 +17,11 @@ import { webUiRouter } from "./web-ui.js";
 
 /** Largest JSON-RPC request body accepted; generous for whole-note rewrites. */
 export const MAX_BODY_BYTES = 1024 * 1024;
-/** Web UI requests per signed-in user per minute: well above a person browsing, typing a search included. */
-export const UI_REQUESTS_PER_MINUTE = 600;
+/**
+ * Requests per client per minute, counted separately for /mcp and the web UI:
+ * far more than an assistant's tool calls or a person browsing make.
+ */
+export const REQUESTS_PER_MINUTE = 600;
 
 const LOCALHOST_BINDS = ["127.0.0.1", "localhost", "::1"];
 
@@ -72,8 +75,8 @@ export interface RemoteMcpOptions {
   ui?: boolean;
   /** Where the UI's files live; defaults to the package's `web/` folder. Tests pass their own. */
   uiRoot?: string;
-  /** Web UI requests allowed per signed-in user per minute (default 600). */
-  uiRequestsPerMinute?: number;
+  /** Requests a client may make per minute, to /mcp and to the web UI each (default 600). */
+  requestsPerMinute?: number;
 }
 
 function tokensMatch(expected: string, actual: string): boolean {
@@ -142,18 +145,13 @@ function requireCloudflareAccess(access: CloudflareAccessOptions) {
     try {
       // Access signs with RS256; pinning it rules out algorithm-confusion tricks.
       // A minute's leeway absorbs clock skew between Cloudflare and this host.
-      const { payload } = await jwtVerify(assertion, keys, {
+      await jwtVerify(assertion, keys, {
         issuer,
         audience,
         algorithms: ["RS256"],
         requiredClaims: ["exp"],
         clockTolerance: 60,
       });
-      // Who signed in, for per-user limits: a user's id or email, or a
-      // service token's name.
-      res.locals.accessUser = [payload.sub, payload.email, payload.common_name].find(
-        (claim): claim is string => typeof claim === "string" && claim !== "",
-      );
     } catch (error) {
       if (error instanceof joseErrors.JOSEError && BAD_ASSERTION.has(error.code)) {
         console.error(`Cloudflare Access assertion rejected: ${error.code}`);
@@ -274,6 +272,33 @@ function bodyError(err: unknown, res: Response, limit: number): void {
   }
 }
 
+/**
+ * Limit each client's requests per minute. It runs before sign-in is checked,
+ * so a flood of bad credentials is cut off too. Behind Cloudflare Tunnel every
+ * request reaches the listener from the tunnel's local address, and Cloudflare
+ * names the real client in Cf-Connecting-IP; without Cloudflare that header is
+ * the client's own to set, so only the connection's address counts.
+ */
+function clientLimit(
+  perMinute: number,
+  behindCloudflare: boolean,
+  refuse: (res: Response) => void,
+) {
+  return rateLimit({
+    windowMs: 60_000,
+    limit: perMinute,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    keyGenerator: (req) => {
+      const forwarded = behindCloudflare ? req.headers["cf-connecting-ip"] : undefined;
+      const address = typeof forwarded === "string" && forwarded !== "" ? forwarded : req.ip;
+      // ipKeyGenerator counts an IPv6 client by its /56, as one network.
+      return ipKeyGenerator(address ?? "");
+    },
+    handler: (_req, res) => refuse(res),
+  });
+}
+
 /** Build an authenticated, stateless Streamable HTTP MCP application. */
 export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
   const { token = "", cloudflareAccess } = options;
@@ -300,6 +325,8 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
   const allowedOrigins = normalizeOrigins(options.allowedOrigins ?? []);
   const allowedHosts = normalizeHosts(options.allowedHosts ?? []);
   const maxBodyBytes = options.maxBodyBytes ?? MAX_BODY_BYTES;
+  const perMinute = options.requestsPerMinute ?? REQUESTS_PER_MINUTE;
+  const tooMany = "Too many requests; try again in a minute";
 
   const app = express();
   // Liveness carries no vault data, so it answers before Host validation: a
@@ -317,9 +344,16 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
     );
   }
 
-  // Order matters: reject foreign origins and missing/invalid tokens before
-  // spending any work parsing an attacker-supplied body.
+  // Order matters: reject foreign origins, too many requests, and
+  // missing/invalid tokens before spending any work parsing an
+  // attacker-supplied body.
   app.use("/mcp", originValidation(allowedOrigins));
+  app.use(
+    "/mcp",
+    clientLimit(perMinute, Boolean(cloudflareAccess), (res) =>
+      jsonRpcError(res, 429, -32000, tooMany),
+    ),
+  );
   app.use("/mcp", requireAuth);
   // Errors from reading or parsing the body (too large, bad JSON, an
   // unsupported charset, a corrupt gzip stream) are all answered here.
@@ -356,21 +390,12 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
   app.get("/mcp", methodNotAllowed);
   app.delete("/mcp", methodNotAllowed);
 
-  // Everything else is the web UI, signed in the same way as /mcp, and
-  // limited per signed-in user: behind a tunnel every request comes from the
-  // same local address, so the address can't tell users apart.
+  // Everything else is the web UI, limited and signed in the same way as /mcp.
   if (options.ui) {
-    const uiLimit = rateLimit({
-      windowMs: 60_000,
-      limit: options.uiRequestsPerMinute ?? UI_REQUESTS_PER_MINUTE,
-      standardHeaders: "draft-8",
-      legacyHeaders: false,
-      keyGenerator: (_req, res) => String(res.locals.accessUser ?? "access"),
-      handler: (_req, res) => {
-        res.status(429).json({ error: "Too many requests; try again in a minute" });
-      },
+    const uiLimit = clientLimit(perMinute, true, (res) => {
+      res.status(429).json({ error: tooMany });
     });
-    app.use(requireAuth, uiLimit, webUiRouter(vault, options.uiRoot));
+    app.use(uiLimit, requireAuth, webUiRouter(vault, options.uiRoot));
   }
 
   return app;
