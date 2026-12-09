@@ -11,6 +11,21 @@ All notable changes to big-brain. The format follows [Keep a Changelog](https://
 - Every MCP tool declares tool hints (MCP annotations): the 10 tools that only read (`brain_overview`, `search_notes`, `read_note`, `list_notes`, `list_projects`, `list_tasks`, `list_tags`, `note_links`, `related_notes`, `vault_health`) are marked read-only, writes say whether they only add (a new note, task or line) or can change what is there (`create_note` among them, since `overwrite` replaces a note), and no tool reaches outside the vault. Clients use the hints to decide what needs your confirmation: ChatGPT treats any tool without them as a write, so before this it asked before every search.
 - `big-brain mcp-http --auth cloudflare-access` runs the remote MCP server behind Cloudflare Access, so ChatGPT's custom MCP servers and other connectors that sign in with OAuth can reach your vault. Access signs you in (and runs the OAuth flow with its Managed OAuth), then forwards each request with a signed JWT; Big Brain checks its signature against your team's published keys, its issuer, its expiry, and the application's AUD tag (`--access-team-domain`, `--access-aud`), and refuses anything else with 401, so a request that bypasses Access gets nothing. The static token stays the default. Setup steps are in [docs/mcp-setup.md](docs/mcp-setup.md#behind-cloudflare-access-chatgpt).
 
+### Fixed
+
+- Search keeps working when semantic search can't: if embeddings are enabled but the `@huggingface/transformers` add-on is missing or a model fails, `search_notes` and `big-brain search` return the full-text results and warn once, instead of failing every search.
+- A note written through a symlink is written where it really lives, and two paths to one note (a symlinked folder) share one write lock, so concurrent appends can't lose each other's text. A write through a symlink also auto-commits the file it changed.
+- Nothing is written, moved or deleted outside the vault through a symlink: the embedding cache, `big-brain index --rebuild`, the lock folder and `archive_note` now check where their path really leads, as note writes already did.
+- Archiving a note that was never committed commits its archived copy instead of failing on the old path.
+- Task text that is empty apart from markers such as `⏫`, or that holds a line break (including Unicode line and paragraph separators), is refused before anything is written. Before, the task was rewritten and then vanished from listings.
+- One malformed frontmatter value (a mapping inside `tags:`, for example) no longer stops the whole vault from loading.
+- Links and tags inside double-backtick code spans are ignored, as inside single backticks, and a link between backtick runs that don't pair up is kept.
+- `daily_log` and `daily_note` write to the configured daily note, never to a note elsewhere that happens to be named after the date.
+- A project or daily template keeps its frontmatter when the title contains quotes, a colon or a `#`, and a template whose YAML anchors refer to themselves works.
+- Frontmatter values ending in blank lines keep them when the note is saved.
+- `big-brain init --vault <dir>` scaffolds into that folder instead of the current one.
+- `big-brain mcp-http`: `/health` answers local probes when `--allowed-hosts` names only the public hostname; allowed hosts match in any case, with a port, or as a bare IPv6 address, and an empty list means none was given; a token containing whitespace is refused at startup (it could never be sent in a bearer header); and every request-body error (an unsupported charset, a corrupt gzip stream) answers as JSON-RPC instead of an HTML error page.
+
 ## 0.5.0 (2026-11-23)
 
 ### Added

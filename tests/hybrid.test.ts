@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -324,6 +325,69 @@ describe("hybridSearch", () => {
     },
   );
 
+  it("never writes the index through a cache folder that links outside the vault", async () => {
+    enableEmbeddings();
+    vault.createNote({ title: "Solo", body: "quantum flux capacitor" });
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "bb-outside-cache-"));
+    try {
+      fs.writeFileSync(path.join(outside, "embeddings.json"), "unrelated file");
+      fs.rmSync(path.join(dir, ".bigbrain"), { recursive: true, force: true });
+      fs.symlinkSync(outside, path.join(dir, ".bigbrain"));
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const results = await hybridSearch(vault, "quantum", {}, { provider: fakeProvider });
+      expect(results.map((r) => r.path)).toEqual(["notes/Solo.md"]);
+      expect(fs.readFileSync(path.join(outside, "embeddings.json"), "utf8")).toBe("unrelated file");
+      expect(error.mock.calls.flat().join("\n")).toContain("outside the vault");
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  const transformersInstalled = (() => {
+    try {
+      createRequire(import.meta.url).resolve("@huggingface/transformers");
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+
+  it.skipIf(transformersInstalled)(
+    "falls back to full-text results when the embedding add-on isn't installed",
+    async () => {
+      enableEmbeddings();
+      vault.createNote({ title: "Solo", body: "quantum flux capacitor" });
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const results = await hybridSearch(vault, "quantum", {});
+      expect(results.map((r) => r.path)).toEqual(["notes/Solo.md"]);
+    },
+  );
+
+  it("falls back to full-text results when the semantic side fails", async () => {
+    enableEmbeddings();
+    vault.createNote({ title: "Solo", body: "quantum flux capacitor" });
+    vault.createNote({ title: "Duo", body: "quantum entanglement" });
+    const broken: EmbeddingProvider = {
+      id: "broken",
+      async embed() {
+        throw new Error("@huggingface/transformers is not installed");
+      },
+    };
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const results = await hybridSearch(vault, "quantum", { limit: 1 }, { provider: broken });
+      const again = await hybridSearch(vault, "quantum", {}, { provider: broken });
+      expect(results.map((r) => r.path)).toEqual(
+        vault.search("quantum", { limit: 1 }).map((r) => r.path),
+      );
+      expect(again).toHaveLength(2);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(String(error.mock.calls[0]![0])).toContain("semantic search unavailable");
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("is exactly lexical when embeddings are disabled", async () => {
     vault.createNote({ title: "Solo", body: "quantum flux capacitor" });
     const hybrid = await hybridSearch(vault, "quantum", {});
@@ -386,6 +450,27 @@ describe("index CLI", () => {
     await indexCommand(["--status"], provider);
     expect(provider).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledWith(expect.stringContaining(`model ${fakeProvider.id}`));
+  });
+
+  it("refuses to rebuild through a cache folder that links outside the vault", async () => {
+    enableEmbeddings();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "bb-outside-cache-"));
+    try {
+      fs.writeFileSync(path.join(outside, "embeddings.json"), "unrelated file");
+      fs.rmSync(path.join(dir, ".bigbrain"), { recursive: true, force: true });
+      fs.symlinkSync(outside, path.join(dir, ".bigbrain"));
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      vi.spyOn(process, "exit").mockImplementation(() => {
+        throw new Error("CLI exited");
+      });
+      const provider = vi.fn().mockResolvedValue(fakeProvider);
+      await expect(indexCommand(["--rebuild"], provider)).rejects.toThrow("CLI exited");
+      expect(error.mock.calls.flat().join("\n")).toContain("outside the vault");
+      expect(fs.readFileSync(path.join(outside, "embeddings.json"), "utf8")).toBe("unrelated file");
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   it("rejects status with rebuild before loading a model or removing the index", async () => {

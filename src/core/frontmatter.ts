@@ -93,7 +93,9 @@ export function stringifyNote(body: string, data: Record<string, unknown>): stri
   // Same layout gray-matter wrote, so existing notes don't churn: the YAML
   // between `---` lines (no block when there are no keys), then the body
   // with a final newline added when it lacks one.
-  const yamlText = yamlEngine.stringify(data).trim();
+  // Drop only the final newline: a `|+` block's trailing blank lines are
+  // part of its value.
+  const yamlText = yamlEngine.stringify(data).replace(/\n$/, "");
   const block = yamlText === "{}" ? "" : `---\n${yamlText}\n---\n`;
   const out = block + withNewline(body);
   // With no keys, no block is written; keep an empty one when the body would

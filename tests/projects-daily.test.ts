@@ -68,6 +68,22 @@ describe("daily notes", () => {
   });
 });
 
+describe("daily note lookup", () => {
+  it("creates the configured daily note instead of writing into a same-named note elsewhere", () => {
+    const configFile = path.join(dir, "brain.config.json");
+    const config = JSON.parse(fs.readFileSync(configFile, "utf8"));
+    fs.writeFileSync(
+      configFile,
+      JSON.stringify({ ...config, folders: { ...config.folders, daily: "." } }),
+    );
+    const other = path.join(dir, "notes", "2026-12-09.md");
+    fs.writeFileSync(other, "# Meeting on 2026-12-09\n");
+    const rootDaily = new Vault(dir);
+    expect(getDailyNote(rootDaily, "2026-12-09").path).toBe("2026-12-09.md");
+    expect(fs.readFileSync(other, "utf8")).toBe("# Meeting on 2026-12-09\n");
+  });
+});
+
 describe("safe filenames", () => {
   it("does not truncate inside a surrogate pair", () => {
     const title = `${"a".repeat(119)}😀tail`;
@@ -109,6 +125,33 @@ describe("templates with their own frontmatter", () => {
     );
     fs.writeFileSync(path.join(dir, "templates", "project.md"), "---\ndue:\n---\n");
     expect(createProject(vault, { title: "Undated" }).path).toBe("projects/Undated.md");
+  });
+
+  it("keeps template metadata when the title has quotes, a colon or a #", () => {
+    fs.writeFileSync(
+      path.join(dir, "templates", "project.md"),
+      '---\naliases: ["{{title}}"]\nsummary: {{title}}\nlabel: "Project {{title}} ({{date}})"\ntags: [from-template]\n---\n# {{title}}\n',
+    );
+    const title = 'Alice "Beta": C# notes';
+    const note = createProject(vault, { title });
+    expect(note.frontmatter.aliases).toEqual([title]);
+    expect(note.frontmatter.summary).toBe(title);
+    expect(String(note.frontmatter.label)).toMatch(
+      /^Project Alice "Beta": C# notes \(\d{4}-\d{2}-\d{2}\)$/,
+    );
+    expect(note.tags).toEqual(["from-template"]);
+    expect(note.body).toContain(`# ${title}`);
+  });
+
+  it("accepts a template whose YAML anchors refer to themselves", () => {
+    fs.writeFileSync(
+      path.join(dir, "templates", "daily.md"),
+      "---\ncustom: &x [*x]\nshared: &s {a: 1}\nagain: *s\n---\n## Log\n",
+    );
+    const note = getDailyNote(vault, "2026-10-12");
+    expect(note.path).toBe("daily/2026-10-12.md");
+    expect(note.frontmatter.shared).toEqual({ a: 1 });
+    expect(note.frontmatter.again).toEqual({ a: 1 });
   });
 
   it("uses a template with unparseable frontmatter whole, as before", () => {

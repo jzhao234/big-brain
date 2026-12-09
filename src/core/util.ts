@@ -117,18 +117,38 @@ function scanFences(lines: string[]): { fenced: boolean[]; open: string | undefi
  * Blank out fenced code blocks and inline code so regexes don't match inside
  * them. Line count is preserved, so line indices still match the input.
  */
+/**
+ * An inline code span: a run of backticks, then text, then a run of the same
+ * length (so ``a `tick` inside`` is one span, as in CommonMark).
+ */
+const CODE_SPAN = /(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)/g;
+
 export function stripCode(body: string): string {
   const lines = body.split("\n");
   const fenced = fencedLines(lines);
-  return lines.map((line, i) => (fenced[i] ? "" : line.replace(/`[^`\n]*`/g, " "))).join("\n");
+  return lines.map((line, i) => (fenced[i] ? "" : line.replace(CODE_SPAN, " "))).join("\n");
 }
 
 export function uniq<T>(arr: T[]): T[] {
   return [...new Set(arr)];
 }
 
+/**
+ * A frontmatter list (or single string) as strings. Only scalars count: a
+ * nested mapping or list has no sensible text, and String() on one can even
+ * throw (`tags: [{toString: null}]`), which would stop the whole vault loading.
+ */
 export function asStringArray(v: unknown): string[] {
-  if (Array.isArray(v)) return v.map(String);
+  if (Array.isArray(v)) return v.flatMap((item) => scalarText(item) ?? []);
   if (typeof v === "string" && v.trim() !== "") return [v];
   return [];
+}
+
+function scalarText(v: unknown): string | undefined {
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return String(v);
+  // YAML reads an unquoted 2026-01-05 as a date.
+  if (v instanceof Date)
+    return Number.isNaN(v.getTime()) ? undefined : v.toISOString().slice(0, 10);
+  return undefined;
 }

@@ -8,7 +8,13 @@ import { parseNote } from "./parse.js";
 import { SearchIndex } from "./search.js";
 import type { BrainConfig, Note, NoteLink, SearchOptions, SearchResult } from "./types.js";
 import { nameKey, openFence, safeFilename, todayISO, toLF, toPosix } from "./util.js";
-import { assertInside, atomicWriteFile, errorCode, withNoteLock } from "./write.js";
+import {
+  assertInside,
+  atomicWriteFile,
+  canonicalNotePath,
+  errorCode,
+  withNoteLock,
+} from "./write.js";
 
 export interface CreateNoteInput {
   title: string;
@@ -437,6 +443,10 @@ export class Vault {
         if (!current)
           throw new Error(`Note changed or moved before it could be archived: ${sourcePath}`);
         const destAbs = path.join(this.dir, destRel);
+        // The folder holding the entry, not only the file it may link to: a
+        // rename moves the entry itself, so one reached through a symlinked
+        // folder would be taken from outside the vault.
+        this.assertInsideVault(path.dirname(current.absPath));
         this.assertInsideVault(current.absPath);
         this.assertInsideVault(destAbs);
         fs.mkdirSync(path.dirname(destAbs), { recursive: true });
@@ -474,7 +484,9 @@ export class Vault {
    * write paths outside this class (e.g. task completion) can trigger it too.
    */
   commit(message: string, touchedPaths: string[]): void {
-    autoCommit(this.dir, message, this.config.git, touchedPaths);
+    // A write through a symlink changes the file it points to; stage that too.
+    const real = touchedPaths.map((p) => canonicalNotePath(this.dir, p));
+    autoCommit(this.dir, message, this.config.git, [...new Set([...touchedPaths, ...real])]);
   }
 
   /** Read a template file's content, if it exists. */
@@ -565,7 +577,7 @@ function cleanRef(ref: string): string {
 const warned = new Set<string>();
 
 /** stderr only (stdout is the MCP transport), and once per message per process. */
-function warnOnce(message: string): void {
+export function warnOnce(message: string): void {
   if (warned.has(message)) return;
   warned.add(message);
   console.error(`big-brain: ${message}`);

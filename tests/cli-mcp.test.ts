@@ -231,3 +231,42 @@ describe("MCP create_note", () => {
     await client.close();
   });
 });
+
+describe("CLI init", () => {
+  async function run(args: string[]) {
+    vi.resetModules();
+    const { Command } = await import("commander");
+    const parse = vi.spyOn(Command.prototype, "parseAsync").mockImplementation(async function (
+      this: InstanceType<typeof Command>,
+    ) {
+      return this;
+    });
+    await import("../src/cli/index.js");
+    const program = parse.mock.instances[0] as unknown as InstanceType<typeof Command>;
+    parse.mockRestore();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(process, "exit").mockImplementation(() => {
+      throw new Error("CLI exited");
+    });
+    await program.parseAsync(["node", "big-brain", ...args]).catch(() => {});
+    return error.mock.calls.flat().join("\n");
+  }
+
+  it("scaffolds into the --vault folder, not the current directory", async () => {
+    const cwd = path.join(dir, "cwd");
+    const target = path.join(dir, "fresh");
+    fs.mkdirSync(cwd);
+    vi.spyOn(process, "cwd").mockReturnValue(cwd);
+    await run(["--vault", target, "init"]);
+    expect(fs.existsSync(path.join(target, "brain.config.json"))).toBe(true);
+    expect(fs.readdirSync(cwd)).toEqual([]);
+  });
+
+  it("refuses two different vault folders", async () => {
+    const error = await run(["--vault", path.join(dir, "a"), "init", path.join(dir, "b")]);
+    expect(error).toContain("Give the vault folder once");
+    expect(fs.existsSync(path.join(dir, "a"))).toBe(false);
+    expect(fs.existsSync(path.join(dir, "b"))).toBe(false);
+  });
+});
