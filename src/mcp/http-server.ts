@@ -12,6 +12,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { createRemoteJWKSet, type JWTVerifyGetKey, errors as joseErrors, jwtVerify } from "jose";
 import type { Vault } from "../core/vault.js";
 import { buildServer } from "./server.js";
+import { webUiRouter } from "./web-ui.js";
 
 /** Largest JSON-RPC request body accepted; generous for whole-note rewrites. */
 export const MAX_BODY_BYTES = 1024 * 1024;
@@ -60,6 +61,14 @@ export interface RemoteMcpOptions {
   allowedOrigins?: string[];
   /** Override the request body cap (bytes); mainly for tests. */
   maxBodyBytes?: number;
+  /**
+   * Also serve the read-only web UI (graph and folder view) at `/`, behind
+   * the same sign-in as /mcp. Needs `cloudflareAccess`: a browser has no way
+   * to send the static bearer token.
+   */
+  ui?: boolean;
+  /** Where the UI's files live; defaults to the package's `web/` folder. Tests pass their own. */
+  uiRoot?: string;
 }
 
 function tokensMatch(expected: string, actual: string): boolean {
@@ -269,6 +278,11 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
   if (/\s/.test(token)) {
     throw new Error("BIG_BRAIN_MCP_TOKEN must not contain spaces or line breaks");
   }
+  if (options.ui && !cloudflareAccess) {
+    throw new Error(
+      "The web UI needs --auth cloudflare-access (a browser can't send the bearer token); run `big-brain ui` to use it locally",
+    );
+  }
   const requireAuth = cloudflareAccess
     ? requireCloudflareAccess(cloudflareAccess)
     : requireBearerAuth({ verifier: new StaticTokenVerifier(token) });
@@ -331,6 +345,9 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
     jsonRpcError(res, 405, -32000, "Method not allowed");
   app.get("/mcp", methodNotAllowed);
   app.delete("/mcp", methodNotAllowed);
+
+  // Everything else is the web UI, signed in the same way as /mcp.
+  if (options.ui) app.use(requireAuth, webUiRouter(vault, options.uiRoot));
 
   return app;
 }

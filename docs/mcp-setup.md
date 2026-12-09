@@ -113,6 +113,10 @@ Hosted connectors such as ChatGPT's custom MCP servers sign in with OAuth and ha
 
 `--access-team-domain` takes the team name (`myteam`) or the team domain. Big Brain fetches your team's signing keys from `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` and caches them. A request with a missing, invalid or expired JWT gets 401 (a minute's leeway allows for clock skew); if the keys can't be fetched, requests get 503 until they can. `BIG_BRAIN_MCP_TOKEN` is not used in this mode. Access only guards traffic that passes through Cloudflare, so the JWT check is what stops a request that reaches the listener some other way; Cloudflare recommends turning on Managed OAuth only for servers that check it.
 
+### The web UI on the same hostname
+
+Add `--ui` to also serve the [web UI](../README.md#see-it-the-web-ui) at `/` on that hostname, signed in by the same Access application: open `https://brain.example.com/` in a browser, sign in, and browse. It needs `--auth cloudflare-access`, since a browser can't send the bearer token; the server refuses to start with `--ui` otherwise. Every page and API request needs a valid Access JWT, exactly like `/mcp`, and `/health` stays open. The UI only reads: its API offers the graph, one note by its exact path, and search. API answers are never cached (`Cache-Control: no-store`), and every page is served under a strict Content Security Policy.
+
 ## ChatGPT / OpenAI
 
 ChatGPT's connector system and the OpenAI Agents SDK both speak MCP. Local stdio needs a bridge; ChatGPT's custom MCP servers connect to the HTTP endpoint through an OAuth gateway, such as [Cloudflare Access](#behind-cloudflare-access-chatgpt). Once connected, paste `prompts/agent-instructions.md` into Custom Instructions.

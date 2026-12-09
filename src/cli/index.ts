@@ -1290,6 +1290,7 @@ program
     "Cloudflare Access application AUD tag",
     process.env.BIG_BRAIN_MCP_ACCESS_AUD,
   )
+  .option("--ui", "also serve the read-only web UI at / (needs --auth cloudflare-access)")
   .action(
     (opts: {
       host: string;
@@ -1299,6 +1300,7 @@ program
       auth: string;
       accessTeamDomain?: string;
       accessAud?: string;
+      ui?: boolean;
     }) => {
       const globalOpts = program.opts<{ vault?: string }>();
       const serverPath = path.join(
@@ -1315,11 +1317,42 @@ program
       if (opts.accessTeamDomain !== undefined)
         args.push("--access-team-domain", opts.accessTeamDomain);
       if (opts.accessAud !== undefined) args.push("--access-aud", opts.accessAud);
+      if (opts.ui) args.push("--ui");
       const child = spawn(process.execPath, [serverPath, ...args], { stdio: "inherit" });
       child.on("exit", (code, signal) =>
         process.exit(code ?? (signal ? 128 + os.constants.signals[signal] : 1)),
       );
     },
   );
+
+program
+  .command("ui")
+  .description("browse the vault in a local web page: graph, folders and notes (read-only)")
+  .option("--host <host>", "loopback address to listen on", "127.0.0.1")
+  .option("--port <port>", "listen port", "3334")
+  .action(async (opts: { host: string; port: string }) => {
+    try {
+      const port = Number(opts.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error(`Invalid --port: ${opts.port}`);
+      }
+      const { createLocalUiApp } = await import("../mcp/web-ui.js");
+      const vault = openVault();
+      const app = createLocalUiApp(vault, opts.host);
+      const listener = app.listen(port, opts.host, (error?: Error) => {
+        if (error) fail(error);
+        const shown = opts.host.includes(":") ? `[${opts.host}]` : opts.host;
+        console.log(
+          `Big Brain UI: http://${shown}:${port}/ (${vault.notes().length} notes, read-only)`,
+        );
+        console.log(pc.dim("Ctrl+C to stop."));
+      });
+      const stop = () => listener.close(() => process.exit(0));
+      process.on("SIGINT", stop);
+      process.on("SIGTERM", stop);
+    } catch (err) {
+      fail(err);
+    }
+  });
 
 program.parseAsync().catch(fail);

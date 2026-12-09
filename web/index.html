@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Big Brain</title>
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="app.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <button id="home" class="brand" type="button" title="Vault overview">
+        <img src="icon.svg" alt="" width="22" height="22" />
+        <span id="vault-name">Big Brain</span>
+      </button>
+      <search class="search">
+        <input
+          id="search"
+          type="search"
+          placeholder="Search notes  /"
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="Search notes: filters the graph by title and lists full-text matches"
+          aria-controls="search-results"
+        />
+        <button id="search-clear" class="search-clear" type="button" aria-label="Clear the search" title="Clear the search" hidden>×</button>
+        <div id="search-results" class="search-results" role="listbox" hidden></div>
+      </search>
+      <div id="stats" class="stats" aria-live="polite"></div>
+      <button id="reload" class="icon-btn" type="button" title="Reload from the vault" aria-label="Reload from the vault">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </button>
+    </header>
+
+    <nav class="pane-tabs" aria-label="Panes">
+      <button type="button" data-pane="folders" aria-pressed="false">Folders</button>
+      <button type="button" data-pane="center" data-view="graph" aria-pressed="true">Graph</button>
+      <button type="button" data-pane="center" data-view="matrix" aria-pressed="false">Matrix</button>
+      <button type="button" data-pane="note" aria-pressed="false">Note</button>
+    </nav>
+
+    <main id="layout" class="layout" data-pane="center">
+      <aside class="pane folders" aria-label="Folders">
+        <div class="pane-head">
+          <span>Folders</span>
+          <button id="collapse-all" class="text-btn" type="button">Collapse all</button>
+        </div>
+        <div id="tree" class="tree" role="tree" aria-label="Notes by folder"></div>
+      </aside>
+
+      <section class="pane center" aria-label="Graph">
+        <div id="toolbar" class="toolbar">
+          <button id="toggle-folders" class="icon-btn pane-toggle" type="button" aria-pressed="true" title="Show or hide the folders" aria-label="Folders panel">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <path d="M4 5h16v14H4zM9 5v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <div class="view-tabs" role="tablist" aria-label="View">
+            <button type="button" role="tab" data-view="graph" aria-selected="true">Graph</button>
+            <button type="button" role="tab" data-view="matrix" aria-selected="false">Matrix</button>
+          </div>
+          <div id="controls" class="controls">
+            <label>Group
+              <select id="group-by">
+                <option value="folder">Folder</option>
+                <option value="area">Area</option>
+                <option value="type">Type</option>
+              </select>
+            </label>
+            <label>Show
+              <select id="scope">
+                <option value="0">Whole vault</option>
+                <option value="1">Selected + links</option>
+                <option value="2">Selected, 2 steps</option>
+              </select>
+            </label>
+          </div>
+          <button id="filters-toggle" class="text-btn filters-toggle" type="button" aria-expanded="false" aria-controls="filter-menu">Filters</button>
+          <div id="filter-menu" class="filter-menu" hidden>
+            <label class="check"><input id="show-daily" type="checkbox" checked /> Daily notes</label>
+            <label class="check"><input id="show-archive" type="checkbox" /> Archive</label>
+            <label class="check"><input id="show-orphans" type="checkbox" checked /> Notes with no links</label>
+          </div>
+          <button id="toggle-note" class="icon-btn pane-toggle" type="button" aria-pressed="true" title="Show or hide the note panel" aria-label="Note panel">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <path d="M4 5h16v14H4zM15 5v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+        <div id="graph-view" class="graph-view">
+          <canvas id="graph" aria-label="Graph of notes and the wikilinks between them; use the folder list to open notes with the keyboard"></canvas>
+          <div id="scope-pill" class="scope-pill" hidden>
+            <span id="scope-text"></span>
+            <button id="scope-clear" type="button" aria-label="Show the whole vault">×</button>
+          </div>
+          <button id="fit" class="canvas-btn" type="button" title="Fit the graph to the window">Fit</button>
+          <div id="legend" class="legend"></div>
+          <div id="tooltip" class="tooltip" hidden></div>
+          <p id="graph-empty" class="graph-empty" hidden>No notes match these filters.</p>
+        </div>
+        <div id="matrix-view" class="matrix-view" hidden>
+          <p class="hint">Each cell counts links from the row's notes to the column's; select one to list them. The diagonal (links inside a group) has its own scale.</p>
+          <p class="hint-short">Rows link to columns. Tap a cell to list the links.</p>
+          <div id="matrix" class="matrix"></div>
+          <div id="matrix-detail" class="matrix-detail" hidden></div>
+        </div>
+      </section>
+
+      <aside class="pane note" aria-label="Note">
+        <div id="note" class="note">
+          <p class="empty">Select a note in the graph or the folder list.</p>
+        </div>
+      </aside>
+    </main>
+
+    <div id="error" class="error" role="alert" hidden>
+      <span id="error-text"></span>
+      <button id="error-reload" class="text-btn" type="button" hidden>Reload page</button>
+      <button id="error-close" class="text-btn" type="button" aria-label="Dismiss">Dismiss</button>
+    </div>
+  </body>
+</html>

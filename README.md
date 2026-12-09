@@ -327,6 +327,17 @@ brain/
 
 Notes are markdown + YAML frontmatter (`type`, `tags`, `status`, `due`…). Tasks are `- [ ]` checkboxes with [Obsidian Tasks](https://publish.obsidian.md/tasks/)-style metadata: `📅 2026-03-01` due, `⏫` priority, `✅` done-date. Full details in [docs/vault-spec.md](docs/vault-spec.md).
 
+## See it: the web UI
+
+`big-brain ui` opens the vault in a web page at `http://127.0.0.1:3334/`: a graph of every note and the wikilinks between them, the folder tree, a matrix that counts the links between folders (or areas, or note types), and a reader for the note you pick, with its backlinks. It only reads; nothing in it changes the vault.
+
+- **Graph.** Scroll or pinch to zoom, drag to pan, click a dot to open the note: its own links are solid lines, the notes that link to it dashed. Select a group in the legend to highlight it. Filters leave out daily notes, the archive, or notes with no links, and Show narrows the graph to the open note and its neighbors.
+- **Folders.** The vault's folders, with arrow-key navigation. Search (press `/`) narrows the tree and the graph as you type, lists full-text matches under the box, and finds a tag exactly with `#tag`.
+- **Matrix.** Each cell counts links from the row's notes to the column's; select one to list them. Links inside one group sit on the diagonal, on their own scale.
+- **Links you can share.** The address bar names the open note (`#note=…`), so Back, Forward and a bookmark all work, and Back returns to where you were reading.
+
+It works on a phone too, with a tab for each pane. It listens on loopback only. To reach it from a phone or another computer, serve it from the remote MCP server behind Cloudflare Access with `--ui` ([docs/mcp-setup.md](docs/mcp-setup.md#the-web-ui-on-the-same-hostname)).
+
 ## MCP tools
 
 | Tool | What it does |
@@ -364,6 +375,7 @@ big-brain append <note> <text>  append [--heading H]    big-brain frontmatter <n
 big-brain archive <note>        archive (non-destructive delete)
 big-brain edit <note> --old T --new T   replace one exact passage (--all for every match)
 big-brain agents status|install|save|render   agent setup from the vault (see Agent profiles)
+big-brain ui                    browse the vault: graph, folders, link matrix (read-only)
 big-brain install-skills        add Claude Code skills  big-brain mcp   run the MCP server
 ```
 

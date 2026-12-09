@@ -14,6 +14,7 @@ interface HttpCliOptions {
   auth: string;
   accessTeamDomain?: string;
   accessAud?: string;
+  ui?: boolean;
 }
 
 const program = new Command()
@@ -47,6 +48,7 @@ const program = new Command()
     "Cloudflare Access application AUD tag",
     process.env.BIG_BRAIN_MCP_ACCESS_AUD,
   )
+  .option("--ui", "also serve the read-only web UI at / (needs --auth cloudflare-access)")
   .parse();
 
 const options = program.opts<HttpCliOptions>();
@@ -87,6 +89,7 @@ try {
     host: options.host,
     allowedHosts,
     allowedOrigins,
+    ui: options.ui,
   });
   const listener = app.listen(port, options.host, (error?: Error) => {
     if (error) {
@@ -96,6 +99,7 @@ try {
     console.error(
       `big-brain remote MCP: http://${options.host}:${port}/mcp (auth: ${options.auth})`,
     );
+    if (options.ui) console.error(`web UI: http://${options.host}:${port}/`);
     console.error(`vault at ${dir} (${vault.notes().length} notes)`);
   });
 
