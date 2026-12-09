@@ -63,6 +63,7 @@
     "@modelcontextprotocol/sdk": "^1.30.0",
     "commander": "^15.1.0",
     "express": "^5.2.1",
+    "express-rate-limit": "^8.5.2",
     "jose": "^6.2.3",
     "js-yaml": "^4.3.2",
     "minisearch": "^7.1.2",

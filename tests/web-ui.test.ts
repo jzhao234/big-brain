@@ -238,10 +238,10 @@ describe("web UI on the remote server", () => {
     keys = createLocalJWKSet(jwks);
   });
 
-  function assertion(): Promise<string> {
+  function assertion(email = "owner@example.com"): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
     return new SignJWT({
-      email: "owner@example.com",
+      email,
       type: "app",
       iss: "https://bb-ui.cloudflareaccess.com",
       aud: [audience],
@@ -273,6 +273,23 @@ describe("web UI on the remote server", () => {
     const graph = await get(base, "/api/graph", signed);
     expect(graph.status).toBe(200);
     expect(JSON.parse(graph.body).nodes.length).toBeGreaterThan(0);
+  });
+
+  it("limits each signed-in user's requests, not everyone's together", async () => {
+    const base = await listen(
+      createRemoteMcpApp(vault, { ...accessOptions(), uiRequestsPerMinute: 3 }),
+    );
+    const owner = { "cf-access-jwt-assertion": await assertion() };
+    const other = { "cf-access-jwt-assertion": await assertion("other@example.com") };
+    for (let i = 0; i < 3; i++) expect((await get(base, "/api/graph", owner)).status).toBe(200);
+    const limited = await get(base, "/api/graph", owner);
+    expect(limited.status).toBe(429);
+    expect(JSON.parse(limited.body).error).toMatch(/too many/i);
+    // Every request arrives from the same address, as behind a tunnel.
+    expect((await get(base, "/api/graph", other)).status).toBe(200);
+    // Unsigned requests are refused before they count.
+    expect((await get(base, "/api/graph")).status).toBe(401);
+    expect((await get(base, "/health")).status).toBe(200);
   });
 
   it("leaves the server without the UI when it isn't asked for", async () => {
