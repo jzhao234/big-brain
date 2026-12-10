@@ -356,6 +356,8 @@ Notes are markdown + YAML frontmatter (`type`, `tags`, `status`, `due`…). Task
 - **Graph.** Scroll or pinch to zoom, drag to pan, click a dot to open the note: its own links are solid lines, the notes that link to it dashed. Select a group in the legend to highlight it. Filters leave out daily notes, the archive, or notes with no links, and Show narrows the graph to the open note and its neighbors.
 - **Folders.** The vault's folders, with arrow-key navigation. Search (press `/`) narrows the tree and the graph as you type, lists full-text matches under the box, and finds a tag exactly with `#tag`.
 - **Matrix.** Each cell counts links from the row's notes to the column's; select one to list them. Links inside one group sit on the diagonal, on their own scale.
+- **History.** The note reader lists the note's commits, newest first: when, who made the change (the assistant, for writes made through one), and what kind. Open a commit to see what it changed. There is no revert button; use `big-brain revert` or `revert_note` for that.
+- **Health.** With no note open, the panel runs the vault checks `big-brain doctor` runs (broken links, overdue tasks, stale summaries…), grouped by rule, worst first, each finding linked to its note.
 - **Links you can share.** The address bar names the open note (`#note=…`), so Back, Forward and a bookmark all work, and Back returns to where you were reading.
 
 It works on a phone too, with a tab for each pane. It listens on loopback only. To reach it from a phone or another computer, serve it from the remote MCP server behind Cloudflare Access with `--ui` ([docs/mcp-setup.md](docs/mcp-setup.md#the-web-ui-on-the-same-hostname)).

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { request, type Server } from "node:http";
@@ -221,6 +222,120 @@ describe("local web UI", () => {
     const base = await listen(createLocalUiApp(vault));
     expect((await get(base, "/api/graph", { host: "evil.example.com" })).status).toBe(403);
     expect(() => createLocalUiApp(vault, "0.0.0.0")).toThrow(/loopback/);
+  });
+});
+
+describe("history and health in the web UI", () => {
+  /** Put the test vault in git, auto-committing as Claude Code for its owner. */
+  function gitVault(): void {
+    const run = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+    run(["init", "-q"]);
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, "brain.config.json"), "utf8"));
+    cfg.git = { autoCommit: true, authorName: "Owner", authorEmail: "o@example.com" };
+    fs.writeFileSync(path.join(dir, "brain.config.json"), JSON.stringify(cfg));
+    run(["add", "-A"]);
+    run(["-c", "user.name=Owner", "-c", "user.email=o@example.com", "commit", "-q", "-m", "seed"]);
+    vault = new Vault(dir);
+  }
+
+  it("lists a note's commits with who made them, and shows what one changed", async () => {
+    gitVault();
+    const saved = process.env.GIT_COMMITTER_NAME;
+    process.env.GIT_COMMITTER_NAME = "Claude Code";
+    try {
+      vault.appendToNote("notes/Beta.md", "A line from the assistant.");
+    } finally {
+      if (saved === undefined) delete process.env.GIT_COMMITTER_NAME;
+      else process.env.GIT_COMMITTER_NAME = saved;
+    }
+    const base = await listen(createLocalUiApp(vault));
+    const res = await get(base, `/api/history?path=${encodeURIComponent("notes/Beta.md")}`);
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    const history = JSON.parse(res.body) as {
+      git: boolean;
+      uncommitted: boolean;
+      versions: {
+        commit: string;
+        committer: string;
+        author: string;
+        change: string;
+        message: string;
+      }[];
+    };
+    expect(history.git).toBe(true);
+    expect(history.uncommitted).toBe(false);
+    expect(history.versions.map((v) => [v.committer, v.change])).toEqual([
+      ["Claude Code", "M"],
+      ["Owner", "A"],
+    ]);
+    expect(history.versions[0]!.author).toBe("Owner");
+
+    const diff = await get(
+      base,
+      `/api/diff?path=${encodeURIComponent("notes/Beta.md")}&commit=${history.versions[0]!.commit.slice(0, 10)}`,
+    );
+    expect(diff.status).toBe(200);
+    const body = JSON.parse(diff.body) as { commit: string; diff: string; truncated: boolean };
+    expect(body.commit).toBe(history.versions[0]!.commit);
+    expect(body.diff).toContain("+A line from the assistant.");
+    expect(body.truncated).toBe(false);
+  });
+
+  it("answers history and diffs by exact path, and refuses a bad hash", async () => {
+    gitVault();
+    const base = await listen(createLocalUiApp(vault));
+    expect((await get(base, "/api/history?path=Beta")).status).toBe(404);
+    expect((await get(base, "/api/history")).status).toBe(400);
+    const beta = encodeURIComponent("notes/Beta.md");
+    expect((await get(base, `/api/diff?path=${beta}`)).status).toBe(400);
+    const bad = await get(
+      base,
+      `/api/diff?path=${beta}&commit=${encodeURIComponent("--output=/tmp/x")}`,
+    );
+    expect(bad.status).toBe(400);
+    expect(JSON.parse(bad.body).error).toMatch(/not a commit hash/);
+    const other = await get(base, `/api/diff?path=${beta}&commit=0000000`);
+    expect(other.status).toBe(400);
+  });
+
+  it("says when the vault isn't in git rather than failing", async () => {
+    const base = await listen(createLocalUiApp(vault));
+    const res = await get(base, `/api/history?path=${encodeURIComponent("notes/Beta.md")}`);
+    expect(res.status).toBe(200);
+    expect(JSON.parse(res.body)).toMatchObject({ git: false, versions: [] });
+  });
+
+  it("serves the vault checks, as doctor runs them", async () => {
+    const base = await listen(createLocalUiApp(vault));
+    const res = await get(base, "/api/health");
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    const health = JSON.parse(res.body) as {
+      total: number;
+      findings: { rule: string; path?: string; severity: string }[];
+    };
+    expect(health.total).toBe(health.findings.length);
+    // projects/Alpha.md links to [[Ghost]], which doesn't exist.
+    expect(
+      health.findings.some((f) => f.rule === "broken-link" && f.path === "projects/Alpha.md"),
+    ).toBe(true);
+  });
+
+  it("keeps a scoped vault's history and health to its folders", async () => {
+    gitVault();
+    const scoped = new Vault(dir, { include: ["notes"] });
+    const base = await listen(createLocalUiApp(scoped));
+    expect(
+      (await get(base, `/api/history?path=${encodeURIComponent("projects/Alpha.md")}`)).status,
+    ).toBe(404);
+    expect(
+      (await get(base, `/api/history?path=${encodeURIComponent("notes/Beta.md")}`)).status,
+    ).toBe(200);
+    const health = JSON.parse((await get(base, "/api/health")).body) as {
+      findings: { path?: string }[];
+    };
+    expect(health.findings.every((f) => !f.path || f.path.startsWith("notes/"))).toBe(true);
   });
 });
 

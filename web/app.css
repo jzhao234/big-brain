@@ -1415,3 +1415,159 @@ a:hover {
     display: none;
   }
 }
+
+/* Note history: its commits, each opening to what it changed. */
+
+.history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.history-row {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  gap: 0 8px;
+  align-items: baseline;
+  width: 100%;
+  padding: 5px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.history-list li:first-child .history-row {
+  border-top: 0;
+}
+
+.history-row:hover .history-msg,
+.history-row:focus-visible .history-msg {
+  color: var(--text);
+}
+
+.history-when {
+  color: var(--faint);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.history-who {
+  font-weight: 600;
+}
+
+.history-change {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.history-msg {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.history-row[aria-expanded="true"] .history-msg {
+  color: var(--text);
+}
+
+.history-note {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.history-diff {
+  margin: 2px 0 10px;
+}
+
+.diff {
+  margin: 0;
+  padding: 6px 0;
+  overflow-x: auto;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* Notes are prose: wrap long lines rather than scroll sideways. */
+.diff span {
+  display: block;
+  min-height: 1.45em;
+  padding: 0 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff-add {
+  color: #1a7f37;
+  background: rgba(46, 160, 67, 0.14);
+}
+
+.diff-del {
+  color: var(--danger);
+  background: rgba(248, 81, 73, 0.12);
+}
+
+.diff-hunk {
+  color: var(--accent);
+}
+
+.diff-meta {
+  color: var(--faint);
+}
+
+@media (prefers-color-scheme: dark) {
+  .diff-add {
+    color: #56d364;
+  }
+}
+
+/* Vault health: the doctor's findings, one group per rule. */
+
+.health-summary {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.health-rule summary {
+  padding: 3px 0;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.health-rule summary .where {
+  margin-left: 6px;
+}
+
+.health-rule-name {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.health-rule.sev-error .health-rule-name {
+  color: var(--danger);
+}
+
+.health-rule.sev-warning .health-rule-name {
+  color: var(--c2);
+}
+
+.health-rule ul {
+  margin: 2px 0 8px 16px;
+}
+
+.health-message {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
