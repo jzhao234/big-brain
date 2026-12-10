@@ -140,56 +140,29 @@ function versions(vault: Vault, note: Note, limit: number): Located[] {
       ...(change === "R" ? { previousPath: inVault(first), previousRepoPath: first } : {}),
     });
   }
-  hideForeignMessages(vault, result, visible);
+  hideForeignMessages(vault, result);
   return result;
 }
 
-const HIDDEN_MESSAGE =
-  "(message hidden: this commit also changed files outside this connection's folders)";
+const HIDDEN_MESSAGE = "(message hidden from this connection)";
+
+/** big-brain's own commit messages: "big-brain: <operation> <path>". */
+const OWN_MESSAGE =
+  /^big-brain: (?:append|edit|rewrite|update frontmatter|complete task in|update task in|create|archive) (.+)$/;
+const OWN_REVERT = /^big-brain: revert (.+) to [0-9a-f]{7}$/;
 
 /**
- * In a scoped vault, a commit message can name what the scope doesn't cover
- * ("move private/Deal.md to notes/Release.md"). A message is kept only when
- * every file its commit changed is inside the scope.
+ * In a scoped vault, a commit message is free text that can name anything
+ * outside the scope ("copy private/Deal.md to notes/Plan.md"), whatever
+ * files the commit changed. Only big-brain's own messages about this note
+ * itself are shown; every other message is hidden.
  */
-function hideForeignMessages(
-  vault: Vault,
-  list: Located[],
-  visible: (repoPath: string) => boolean,
-): void {
-  if (vault.include === undefined || list.length === 0) return;
-  const commits = [...new Set(list.map((v) => v.commit))];
-  let out = "";
-  try {
-    out = readGit(vault.dir, [
-      "log",
-      "--no-walk=unsorted",
-      "-z",
-      // Both sides of a move, not only where the file went.
-      "--no-renames",
-      "--diff-merges=first-parent",
-      `--format=${RECORD}%H`,
-      "--name-only",
-      ...commits,
-    ]);
-  } catch {
-    // Can't tell which files they changed: hide them all.
-  }
-  // Each commit, in the order given: a header token, then its paths (the
-  // first led by a newline). A header is only ever the next commit expected.
-  const foreign = new Set<string>();
-  let current: string | undefined;
-  let next = 0;
-  for (const token of out.split("\0")) {
-    if (next < commits.length && token === `${RECORD}${commits[next]}`) {
-      current = commits[next++];
-      continue;
-    }
-    const repoPath = token.replace(/^\n/, "");
-    if (current !== undefined && repoPath !== "" && !visible(repoPath)) foreign.add(current);
-  }
+function hideForeignMessages(vault: Vault, list: Located[]): void {
+  if (vault.include === undefined) return;
   for (const v of list) {
-    if (next < commits.length || foreign.has(v.commit)) v.message = HIDDEN_MESSAGE;
+    const named = (OWN_MESSAGE.exec(v.message) ?? OWN_REVERT.exec(v.message))?.[1];
+    const ownPaths = [v.path, v.previousPath].filter((p): p is string => p !== undefined);
+    if (named === undefined || !ownPaths.includes(named)) v.message = HIDDEN_MESSAGE;
   }
 }
 

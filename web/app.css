@@ -1427,7 +1427,7 @@ a:hover {
 /* Fixed columns, so dates, names and actions line up from row to row. */
 .history-row {
   display: grid;
-  grid-template-columns: 1em 6.5em minmax(0, 8.5em) minmax(0, 1fr);
+  grid-template-columns: 1em 4.5em minmax(0, 8.5em) minmax(0, 1fr);
   gap: 0 8px;
   align-items: baseline;
   padding: 6px 0;
@@ -1443,7 +1443,8 @@ a:hover {
 }
 
 .history-row::before {
-  content: "▸";
+  /* Decoration: the disclosure state is already announced. */
+  content: "▸" / "";
   color: var(--faint);
   transition: transform 0.15s;
 }
@@ -1498,6 +1499,22 @@ a:hover {
 
 .history-diff {
   margin: 2px 0 10px;
+}
+
+.history-meta {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.history-meta code {
+  user-select: all;
+}
+
+.diff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
 }
 
 .history-hide,
@@ -1557,9 +1574,11 @@ a:hover {
 }
 
 /* The words that changed within a line. */
+/* Plain text color on a stronger fill, for contrast in both themes. */
 .diff ins,
 .diff del {
   border-radius: 2px;
+  color: var(--text);
   text-decoration: none;
 }
 
@@ -1641,6 +1660,10 @@ a:hover {
   color: var(--muted);
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+.health-message + .health-message {
+  margin-top: 3px;
 }
 
 .health-message a {

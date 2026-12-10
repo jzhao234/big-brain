@@ -2069,12 +2069,18 @@ function historyRow(path, v) {
     ],
   );
   const diff = el("div", { className: "history-diff", attrs: { id: diffId } });
+  // The hash and exact time, readable and copyable on touch and keyboard
+  // too (for big-brain revert), not only in the tooltip.
+  const meta = el("p", { className: "history-meta" }, [
+    el("code", { text: v.commit.slice(0, 7) }),
+    ` · ${when.toLocaleString()} · ${who === v.author ? who : `${who} for ${v.author}`}`,
+  ]);
   const item = el("details", { className: "history-item" }, [summary, diff]);
   let loaded = false;
   item.addEventListener("toggle", async () => {
     if (!item.open || loaded) return;
     loaded = true;
-    diff.replaceChildren(el("p", { className: "empty", text: "Loading the change…" }));
+    diff.replaceChildren(meta, el("p", { className: "empty", text: "Loading the change…" }));
     try {
       /** @type {DiffView} */
       const d = await api(
@@ -2090,11 +2096,17 @@ function historyRow(path, v) {
         summary.scrollIntoView({ block: "nearest" });
         summary.focus();
       });
-      diff.replaceChildren(renderDiff(d), hide);
+      const { body, actions } = renderDiff(d);
+      diff.replaceChildren(
+        meta,
+        body,
+        el("div", { className: "diff-actions" }, [...actions, hide]),
+      );
     } catch (error) {
       loaded = false;
       if (error instanceof SignInError) showError(error);
       diff.replaceChildren(
+        meta,
         el("p", {
           className: "empty",
           text: error instanceof Error ? error.message : String(error),
@@ -2111,13 +2123,17 @@ function historyRow(path, v) {
  * followed by its replacement marks the words that changed: notes are prose,
  * and a paragraph is one long line.
  * @param {DiffView} d
+ * @returns {{ body: HTMLElement, actions: HTMLElement[] }}
  */
 function renderDiff(d) {
   const lines = d.diff.replace(/\n$/, "").split("\n");
   const start = lines.findIndex((l) => l.startsWith("@@"));
   const body = start === -1 ? [] : lines.slice(start);
   if (body.length === 0) {
-    return el("p", { className: "empty", text: "No text changes (a move, or a binary file)." });
+    return {
+      body: el("p", { className: "empty", text: "No text changes (a move, or a binary file)." }),
+      actions: [],
+    };
   }
   /** @type {Node[]} */
   const out = [];
@@ -2130,34 +2146,49 @@ function renderDiff(d) {
       continue;
     }
     if (line.startsWith("-")) {
-      // A run of removed lines, then the run of lines that replaced them:
-      // pair them up in order.
+      // A run of removed lines, then the run of lines that replaced them.
       let end = i;
       while (body[end]?.startsWith("-")) end++;
       let addEnd = end;
       while (body[addEnd]?.startsWith("+")) addEnd++;
-      const removed = body.slice(i, end);
-      const added = body.slice(end, addEnd);
-      const pairs = Math.min(removed.length, added.length);
-      const marked = removed.map((r, k) =>
-        k < pairs ? wordDiff(r.slice(1), (added[k] ?? "").slice(1)) : undefined,
-      );
+      const removed = body.slice(i, end).map((r) => r.slice(1));
+      const added = body.slice(end, addEnd).map((a) => a.slice(1));
+      /** @type {(ReturnType<typeof wordDiff> | undefined)[]} */
+      const before = [];
+      /** @type {(ReturnType<typeof wordDiff> | undefined)[]} */
+      const after = [];
+      // Pair a removed line with a later added line only when they share
+      // most of their words: a new bullet above an edited paragraph is not
+      // that paragraph's replacement.
+      let next = 0;
       removed.forEach((r, k) => {
-        out.push(diffLine("del", "-", marked[k]?.before ?? [r.slice(1)]));
+        for (let c = next; c < Math.min(added.length, next + 5); c++) {
+          const words = wordDiff(r, added[c] ?? "");
+          if (words.similarity >= 0.5) {
+            before[k] = words;
+            after[c] = words;
+            next = c + 1;
+            break;
+          }
+        }
+      });
+      removed.forEach((r, k) => {
+        out.push(diffLine("del", "-", before[k]?.before ?? [r]));
       });
       added.forEach((a, k) => {
-        out.push(diffLine("add", "+", marked[k]?.after ?? [a.slice(1)]));
+        out.push(diffLine("add", "+", after[k]?.after ?? [a]));
       });
       i = addEnd - 1;
       continue;
     }
     const kind = line.startsWith("+") ? "add" : line.startsWith("\\") ? "meta" : "ctx";
-    if (kind === "ctx" && line.length > 240) longContext = true;
+    // Two wrapped lines hold about 80 characters on a phone.
+    if (kind === "ctx" && line.length > 80) longContext = true;
     out.push(el("span", { className: `diff-${kind}`, text: line }));
   }
   const pre = el("pre", { className: "diff" }, out);
-  /** @type {Node[]} */
-  const parts = [pre];
+  /** @type {HTMLElement[]} */
+  const actions = [];
   if (longContext) {
     // Unchanged lines show their start; the reader can ask for all of them.
     const more = el("button", {
@@ -2169,14 +2200,16 @@ function renderDiff(d) {
       pre.classList.add("diff-full");
       more.remove();
     });
-    parts.push(more);
+    actions.push(more);
   }
-  if (d.truncated) {
-    parts.push(
+  if (!d.truncated) return { body: pre, actions };
+  return {
+    body: el("div", {}, [
+      pre,
       el("p", { className: "empty", text: "Cut short: the change is too long to show in full." }),
-    );
-  }
-  return parts.length === 1 ? pre : el("div", {}, parts);
+    ]),
+    actions,
+  };
 }
 
 /**
@@ -2199,7 +2232,8 @@ function diffLine(kind, sign, parts) {
  * common run of words. Long lines fall back to the common start and end.
  * @param {string} a
  * @param {string} b
- * @returns {{ before: (string | { changed: string })[], after: (string | { changed: string })[] }}
+ * @returns {{ before: (string | { changed: string })[], after: (string | { changed: string })[],
+ *   similarity: number }}
  */
 function wordDiff(a, b) {
   const x = a.match(/\s+|[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]/gu) ?? [];
@@ -2261,7 +2295,10 @@ function wordDiff(a, b) {
     });
     return parts;
   };
-  return { before: runs(x, keepX), after: runs(y, keepY) };
+  // The share of characters the two lines have in common.
+  const common = x.reduce((n, word, i) => n + (keepX[i] ? word.length : 0), 0);
+  const similarity = common / Math.max(1, a.length, b.length);
+  return { before: runs(x, keepX), after: runs(y, keepY), similarity };
 }
 
 /**
@@ -2277,7 +2314,7 @@ function shortDate(when) {
     undefined,
     when.getFullYear() === now.getFullYear()
       ? { month: "short", day: "numeric" }
-      : { year: "numeric", month: "short", day: "numeric" },
+      : { year: "2-digit", month: "numeric", day: "numeric" },
   );
 }
 
@@ -2380,7 +2417,9 @@ function linkPaths(text) {
     const stop = end + 3;
     let start = -1;
     for (let i = Math.max(from, stop - 400); i < stop; i++) {
-      if (state.nodes.has(text.slice(i, stop))) {
+      // Not the tail of a longer path: "old-notes/Plan.md" is not notes/Plan.md.
+      const boundary = i === 0 || /[\s(,:;"'[]/.test(text.charAt(i - 1));
+      if (boundary && state.nodes.has(text.slice(i, stop))) {
         start = i;
         break;
       }
@@ -2460,8 +2499,13 @@ async function loadHealth(host) {
     // One entry per note: a note with three overdue tasks is listed once.
     /** @type {Map<string, Finding[]>} */
     const byPath = new Map();
-    for (const f of findings) byPath.set(f.path ?? "", [...(byPath.get(f.path ?? "") ?? []), f]);
-    const items = [...byPath.entries()].map(([path, list]) => {
+    // A finding with no note (a name two notes share) stands alone.
+    findings.forEach((f, i) => {
+      const key = f.path ?? `\u0000${i}`;
+      byPath.set(key, [...(byPath.get(key) ?? []), f]);
+    });
+    const items = [...byPath.values()].map((list) => {
+      const path = list[0]?.path ?? "";
       const node = path ? state.nodes.get(path) : undefined;
       // stale-summary names the section it means: jump straight to it.
       const heading =

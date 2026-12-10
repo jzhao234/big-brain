@@ -27,7 +27,7 @@ All notable changes to big-brain. The format follows [Keep a Changelog](https://
 
 ### Fixed
 
-- A scoped connection no longer sees the message of a commit that also changed files outside its folders (a message such as "move private/Deal.md to notes/Release.md" named them); `note_history`, `diff_note` and the web UI show that it is hidden instead.
+- A scoped connection sees only big-brain's own commit messages about a note. Any other message is free text that could name notes outside its folders ("copy private/Deal.md to notes/Release.md"), so `note_history`, `diff_note` and the web UI show it as hidden.
 - `vault_health` no longer holds up the MCP server: dating each note's lines with `git blame` (for the stale-summary check) now runs without blocking, so other requests are answered meanwhile.
 - Reading a note's history or the vault's health no longer rewrites git's index: the status checks behind them run with `--no-optional-locks`.
 - Search keeps working when semantic search can't: if the `@huggingface/transformers` add-on is missing, `search_notes` and `big-brain search` quietly return the full-text results, and if it is installed but a model fails they warn once and do the same, instead of failing every search.

@@ -109,14 +109,10 @@ describe("review findings", () => {
     git(...id, "commit", "-qm", "move work/clients/Deal.md to life");
     const vault = Vault.open(dir, { scope: "personal" });
     const versions = noteHistory(vault, "Deal").versions;
-    // The move also changed a file outside the scope: its message, which
-    // names that file, is hidden too.
+    // Its message names the file outside the scope: a scope sees only
+    // big-brain's own messages about the note.
     expect(versions.map((v) => [v.message, v.change, v.previousPath])).toEqual([
-      [
-        "(message hidden: this commit also changed files outside this connection's folders)",
-        "A",
-        undefined,
-      ],
+      ["(message hidden from this connection)", "A", undefined],
     ]);
     expect(JSON.stringify(versions)).not.toContain("work/");
     expect(noteDiff(vault, "Deal").diff).not.toContain("Confidential");

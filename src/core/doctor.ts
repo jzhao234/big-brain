@@ -14,7 +14,9 @@ import { sameRank, type Vault } from "./vault.js";
 
 /** Lint the vault: broken links, duplicate names, stale projects, overdue tasks, hygiene. */
 /** When each line of a note was last committed (ms), by `git blame`. */
-type LineTimes = (vaultDir: string, relPath: string) => number[] | undefined;
+type LineTimes = (vaultDir: string, note: Note) => number[] | undefined;
+
+const blameNow: LineTimes = (vaultDir, note) => lineChangeTimes(vaultDir, note.path);
 
 /**
  * runDoctor for a server: the one slow step, dating the lines of every note
@@ -22,24 +24,26 @@ type LineTimes = (vaultDir: string, relPath: string) => number[] | undefined;
  * at a time, so the server answers other requests meanwhile.
  */
 export async function runDoctorAsync(vault: Vault): Promise<DoctorFinding[]> {
-  const dated = new Map<string, number[] | undefined>();
+  // Each note's line dates, with the version of the note they were taken for.
+  const dated = new Map<Note, number[] | undefined>();
   if (isGitRepo(vault.dir)) {
     const queue = vault
       .notes(false)
-      .filter((n) => n.type !== "daily" && staleSummaryInput(n) !== undefined)
-      .map((n) => n.path);
+      .filter((n) => n.type !== "daily" && staleSummaryInput(n) !== undefined);
     const worker = async () => {
-      for (let p = queue.shift(); p !== undefined; p = queue.shift()) {
-        dated.set(p, await lineChangeTimesAsync(vault.dir, p));
+      for (let note = queue.shift(); note !== undefined; note = queue.shift()) {
+        dated.set(note, await lineChangeTimesAsync(vault.dir, note.path));
       }
     };
     await Promise.all(Array.from({ length: 4 }, worker));
   }
-  // A note added since is dated the ordinary way.
-  return runDoctor(vault, (dir, p) => (dated.has(p) ? dated.get(p) : lineChangeTimes(dir, p)));
+  // A note written meanwhile (another request) is a new version: its old
+  // dates would not match its lines, and dating it now would block, so it
+  // waits for the next run.
+  return runDoctor(vault, (_dir, note) => dated.get(note));
 }
 
-export function runDoctor(vault: Vault, lineTimes: LineTimes = lineChangeTimes): DoctorFinding[] {
+export function runDoctor(vault: Vault, lineTimes: LineTimes = blameNow): DoctorFinding[] {
   const findings: DoctorFinding[] = [];
   const notes = vault.notes(true);
   const active = notes.filter((n) => !n.archived);
@@ -393,7 +397,7 @@ function staleSummary(
   const input = staleSummaryInput(note);
   if (!input) return undefined;
   const { summary, lines, summaryLines, entries } = input;
-  const times = lineTimes(vaultDir, note.path);
+  const times = lineTimes(vaultDir, note);
   if (!times) return undefined;
   const at = (i: number): number | undefined => times[note.bodyLine + i];
   const summaryTimes = summaryLines.map(at);

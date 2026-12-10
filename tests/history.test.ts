@@ -586,30 +586,37 @@ describe("history in a scoped vault, and read-only git", () => {
     git([...id, "commit", "-q", "-m", message], dir);
   };
 
-  it("hides a commit message when its commit also changed files outside the scope", () => {
-    makeVault();
-    fs.mkdirSync(path.join(dir, "notes"));
+  it("shows a scope only big-brain's own messages about the note", () => {
+    const vault = makeVault();
+    vault.createNote({ title: "Release", folder: "notes", body: "one" });
+    vault.appendToNote("notes/Release.md", "two");
+    // A copy changes only the note, yet its message names a private file.
     fs.mkdirSync(path.join(dir, "private"));
-    fs.writeFileSync(path.join(dir, "notes/Release.md"), "# Release\n\none\n");
-    commitAll("start release");
-    fs.writeFileSync(path.join(dir, "notes/Release.md"), "# Release\n\ntwo\n");
-    fs.writeFileSync(path.join(dir, "private/Deal.md"), "# Deal\n");
-    commitAll("release notes for the Acme deal in private/Deal.md");
-    fs.writeFileSync(path.join(dir, "notes/Release.md"), "# Release\n\nthree\n");
-    commitAll("tidy release");
+    fs.writeFileSync(path.join(dir, "private/Acquisition.md"), "# Acquisition\n\nthree\n");
+    commitAll("add acquisition");
+    fs.copyFileSync(path.join(dir, "private/Acquisition.md"), path.join(dir, "notes/Release.md"));
+    git(["add", "notes/Release.md"], dir);
+    git([...id, "commit", "-q", "-m", "copy private/Acquisition.md to notes/Release.md"], dir);
+    // A message made to look like big-brain's, about another note.
+    fs.appendFileSync(path.join(dir, "notes/Release.md"), "four\n");
+    git(["add", "notes/Release.md"], dir);
+    git([...id, "commit", "-q", "-m", "big-brain: edit private/Acquisition.md"], dir);
     const scoped = new Vault(dir, { include: ["notes"], scope: "public" });
     const messages = noteHistory(scoped, "notes/Release.md").versions.map((v) => v.message);
     expect(messages).toEqual([
-      "tidy release",
-      "(message hidden: this commit also changed files outside this connection's folders)",
-      "start release",
+      "(message hidden from this connection)",
+      "(message hidden from this connection)",
+      "big-brain: append notes/Release.md",
+      "big-brain: create notes/Release.md",
     ]);
-    const middle = git(["rev-parse", "HEAD~1"], dir).trim();
-    expect(JSON.stringify(noteDiff(scoped, "notes/Release.md", { commit: middle }))).not.toMatch(
-      /Acme/,
+    const copy = git(["rev-parse", "HEAD~1"], dir).trim();
+    expect(JSON.stringify(noteDiff(scoped, "notes/Release.md", { commit: copy }))).not.toMatch(
+      /private/,
     );
     // The whole vault sees every message.
-    expect(noteHistory(new Vault(dir), "notes/Release.md").versions[1]!.message).toMatch(/Acme/);
+    expect(noteHistory(new Vault(dir), "notes/Release.md").versions[1]!.message).toMatch(
+      /Acquisition/,
+    );
   });
 
   it("hides the message of a move in from outside the scope", () => {
