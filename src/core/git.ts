@@ -195,6 +195,18 @@ function sleepSync(ms: number): void {
  * untracked), as repository-relative paths (the vault may be a subfolder of
  * its repository). Empty when the vault isn't a git repo or git fails.
  */
+/**
+ * The vault folder's path inside its repository ("" at the root, else ending
+ * in "/"), or undefined when git can't say.
+ */
+export function repoPrefix(vaultDir: string): string | undefined {
+  try {
+    return readGit(vaultDir, ["rev-parse", "--show-prefix"]).replace(/\r?\n$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
 export function uncommittedFiles(vaultDir: string): string[] {
   let out: string;
   try {

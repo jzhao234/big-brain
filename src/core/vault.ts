@@ -14,8 +14,21 @@ import {
   atomicWriteFile,
   canonicalNotePath,
   errorCode,
+  realNotePath,
   withNoteLock,
 } from "./write.js";
+
+export interface VaultOptions {
+  /** Refuse every note write (creating, changing, moving, reverting). */
+  readOnly?: boolean;
+  /**
+   * Vault-relative folders and files this vault is limited to: notes
+   * anywhere else are never read and can't be written.
+   */
+  include?: string[];
+  /** The brain.config.json scope these limits came from, for messages. */
+  scope?: string;
+}
 
 export interface CreateNoteInput {
   title: string;
@@ -39,6 +52,12 @@ export interface CreateNoteInput {
 export class Vault {
   readonly dir: string;
   readonly config: BrainConfig;
+  /** Every note write is refused. */
+  readonly readOnly: boolean;
+  /** The folders and files this vault is limited to; undefined for the whole vault. */
+  readonly include: readonly string[] | undefined;
+  /** The named scope this vault was opened with, if any. */
+  readonly scope: string | undefined;
   private notesByPath = new Map<string, Note>();
   /** name key (title, alias, filename stem) -> matches, best first; rebuilt lazily. */
   private nameIndex: Map<string, NameMatch[]> | undefined;
@@ -47,11 +66,82 @@ export class Vault {
   private index = new SearchIndex();
   private folderTypes: Record<string, string>;
 
-  constructor(dir: string) {
+  constructor(dir: string, options: VaultOptions = {}) {
     this.dir = path.resolve(dir);
     this.config = loadConfig(this.dir);
+    this.readOnly = options.readOnly === true;
+    this.include = options.include?.map((entry) => {
+      const folder = this.vaultFolder(entry);
+      if (folder === "") throw new Error("A scope must name a folder or file, not the whole vault");
+      return folder;
+    });
+    this.scope = options.scope;
     this.folderTypes = folderTypeMap(this.config);
     this.refresh();
+  }
+
+  /**
+   * Open a vault, optionally limited to a scope named in brain.config.json
+   * `scopes`. `readOnly` adds to the scope's own setting; it never lifts it.
+   */
+  static open(dir: string, opts: { scope?: string; readOnly?: boolean } = {}): Vault {
+    if (opts.scope === undefined) return new Vault(dir, { readOnly: opts.readOnly });
+    const whole = loadConfig(path.resolve(dir));
+    const scope = Object.hasOwn(whole.scopes, opts.scope) ? whole.scopes[opts.scope] : undefined;
+    if (!scope) {
+      const known = Object.keys(whole.scopes);
+      throw new Error(
+        `No scope named ${opts.scope} in brain.config.json${known.length > 0 ? ` (scopes: ${known.join(", ")})` : ""}`,
+      );
+    }
+    return new Vault(dir, {
+      include: scope.include,
+      readOnly: opts.readOnly === true || scope.readOnly === true,
+      scope: opts.scope,
+    });
+  }
+
+  /**
+   * Whether a vault-relative path is inside this vault's scope, by its path
+   * and by where it really lives, so a symlink inside an included folder
+   * can't reach a folder outside it, or outside the vault.
+   */
+  inScope(rel: string): boolean {
+    const include = this.include;
+    if (include === undefined) return true;
+    const covered = (p: string) =>
+      include.some((entry) => p === entry || p.startsWith(`${entry}/`));
+    if (!covered(rel)) return false;
+    // Where it really is must be covered too; somewhere outside the vault, or
+    // a path that can't be resolved, is not.
+    const real = realNotePath(this.dir, rel);
+    return real !== undefined && covered(real);
+  }
+
+  /** Parse a file's text as the note at `rel`, whether or not the vault lists it. */
+  private parseFile(rel: string, abs: string, raw: string): Note {
+    return parseNote({
+      relPath: rel,
+      absPath: abs,
+      raw,
+      mtimeMs: 0,
+      folderTypes: this.folderTypes,
+      archiveFolder: this.config.folders.archive,
+    });
+  }
+
+  /** Refuse a write in read-only mode or outside the scope, before anything changes. */
+  private assertWritable(rel: string): void {
+    if (this.readOnly) {
+      throw new Error(
+        `This vault is open read-only${this.scope ? ` (scope ${this.scope})` : ""}: ${rel} was not changed`,
+      );
+    }
+    if (!this.inScope(rel)) {
+      throw new Error(
+        `${rel} is outside the folders this connection can use (${(this.include ?? []).join(", ")})`,
+      );
+    }
   }
 
   /** Rescan the vault, reparsing only files whose stat signature changed. */
@@ -72,6 +162,7 @@ export class Vault {
     const seen = new Set<string>();
     for (const rel of files) {
       const posix = toPosix(rel);
+      if (!this.inScope(posix)) continue;
       seen.add(posix);
       const abs = path.join(this.dir, rel);
       let stat: fs.Stats;
@@ -247,14 +338,19 @@ export class Vault {
       const rel = folder === "" ? filename : `${folder}/${filename}`;
       const abs = path.join(this.dir, rel);
       this.assertVisible(rel);
+      this.assertWritable(rel);
       note = withNoteLock(this.dir, rel, () => {
         this.assertInsideVault(abs);
+        this.assertWritable(rel);
         const exists = fs.existsSync(abs);
         if (exists && !input.overwrite) {
           if (unique) return undefined;
           throw new Error(`Note already exists: ${rel} (pass overwrite to replace it)`);
         }
         const previous = exists ? fs.readFileSync(abs, "utf8") : undefined;
+        // The file itself, not the vault's view of it: one the vault doesn't
+        // list (an ignored folder, another letter case) may still be locked.
+        if (previous !== undefined) assertUnlocked(this.parseFile(rel, abs, previous));
         atomicWriteFile(abs, content);
         const created = this.reloadPath(rel);
         if (!created) {
@@ -283,9 +379,12 @@ export class Vault {
     const initial = this.get(ref);
     if (!initial) throw new Error(`Note not found: ${ref}`);
     const notePath = initial.path;
+    this.assertWritable(notePath);
     const updated = withNoteLock(this.dir, notePath, () => {
       const note = this.reloadPath(notePath);
       if (!note) throw new Error(`Note changed or moved before it could be written: ${notePath}`);
+      this.assertWritable(notePath);
+      assertUnlocked(note);
       // Mutations always work on LF text (even a minority of CRLF lines would
       // break line-based edits); the result is written back with the file's
       // dominant line ending, so editing a CRLF note never flips it to LF. (A
@@ -442,10 +541,14 @@ export class Vault {
     const current = this.get(ref);
     if (!current) throw new Error(`Note not found: ${ref}`);
     const notePath = current.path;
+    this.assertWritable(notePath);
+    assertUnlocked(current);
     let source: RevertSource | undefined;
     const updated = withNoteLock(this.dir, notePath, () => {
       const note = this.reloadPath(notePath);
       if (!note) throw new Error(`Note changed or moved before it could be reverted: ${notePath}`);
+      this.assertWritable(notePath);
+      assertUnlocked(note);
       // Chosen under the lock, from the note that is here now: one archived
       // and replaced meanwhile has a history of its own.
       source = versionText(this, note, commit);
@@ -488,11 +591,16 @@ export class Vault {
       throw new Error("folders.archive in brain.config.json must name a folder");
     const destRel = `${archiveFolder}/${sourcePath}`;
     this.assertVisible(destRel);
+    this.assertWritable(sourcePath);
+    this.assertWritable(destRel);
     const archived = withNoteLock(this.dir, sourcePath, () =>
       withNoteLock(this.dir, destRel, () => {
         const current = this.reloadPath(sourcePath);
         if (!current)
           throw new Error(`Note changed or moved before it could be archived: ${sourcePath}`);
+        this.assertWritable(sourcePath);
+        this.assertWritable(destRel);
+        assertUnlocked(current);
         const destAbs = path.join(this.dir, destRel);
         // The folder holding the entry, not only the file it may link to: a
         // rename moves the entry itself, so one reached through a symlinked
@@ -639,6 +747,28 @@ function usesCRLF(raw: string): boolean {
   const crlf = raw.match(/\r\n/g)?.length ?? 0;
   const all = raw.match(/\n/g)?.length ?? 0;
   return crlf > 0 && crlf * 2 >= all;
+}
+
+/**
+ * Whether a note is locked against every big-brain write: `locked: true` in
+ * its frontmatter. A block that didn't parse can't hide the flag: the line
+ * itself is looked for.
+ */
+export function isLocked(note: Note): boolean {
+  if (note.frontmatter.locked === true) return true;
+  if (note.frontmatterError === undefined) return false;
+  const head = toLF(note.raw).split("\n").slice(0, note.bodyLine).join("\n");
+  // Any YAML spelling of `locked: true` (quoted key, space before the
+  // colon, True or TRUE): with the block unreadable, fail closed.
+  return /^(?:locked|"locked"|'locked')[ \t]*:[ \t]*(?:true|True|TRUE)[ \t]*(?:#.*)?$/m.test(head);
+}
+
+function assertUnlocked(note: Note): void {
+  if (isLocked(note)) {
+    throw new Error(
+      `${note.path} is locked (locked: true in its frontmatter), so big-brain won't change it; edit it by hand, or remove that line first`,
+    );
+  }
 }
 
 /** Writes that re-serialize frontmatter would drop a block that didn't parse. */

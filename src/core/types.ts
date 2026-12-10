@@ -142,6 +142,18 @@ export interface BrainConfig {
   embeddings: EmbeddingsConfig;
   /** What `big-brain context` shows an agent at session start. */
   context: ContextConfig;
+  /**
+   * Named parts of the vault a connection can be limited to, by name: the
+   * MCP servers' `--scope` and the HTTP server's `/mcp/<name>` endpoints.
+   */
+  scopes: Record<string, ScopeConfig>;
+}
+
+export interface ScopeConfig {
+  /** Vault-relative folders and files; nothing outside them exists for the scope. */
+  include: string[];
+  /** Refuse every write through the scope. */
+  readOnly?: boolean;
 }
 
 export interface ContextConfig {

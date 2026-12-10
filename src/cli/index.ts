@@ -1301,7 +1301,9 @@ agents
 program
   .command("mcp")
   .description("run the MCP server over stdio (same as big-brain-mcp)")
-  .action(() => {
+  .option("--scope <name>", "limit it to a scope from brain.config.json `scopes`")
+  .option("--read-only", "offer only the tools that read; refuse every write")
+  .action((local: { scope?: string; readOnly?: boolean }) => {
     const opts = program.opts<{ vault?: string }>();
     const serverPath = path.join(
       path.dirname(fileURLToPath(import.meta.url)),
@@ -1310,6 +1312,8 @@ program
       "index.js",
     );
     const args = opts.vault ? ["--vault", opts.vault] : [];
+    if (local.scope !== undefined) args.push("--scope", local.scope);
+    if (local.readOnly) args.push("--read-only");
     const child = spawn(process.execPath, [serverPath, ...args], { stdio: "inherit" });
     child.on("exit", (code, signal) =>
       process.exit(code ?? (signal ? 128 + os.constants.signals[signal] : 1)),
@@ -1347,6 +1351,8 @@ program
     process.env.BIG_BRAIN_MCP_ACCESS_AUD,
   )
   .option("--ui", "also serve the read-only web UI at / (needs --auth cloudflare-access)")
+  .option("--read-only", "offer only the tools that read; refuse every write")
+  .option("--scope <name>", "serve only this scope from brain.config.json, at /mcp")
   .action(
     (opts: {
       host: string;
@@ -1357,6 +1363,8 @@ program
       accessTeamDomain?: string;
       accessAud?: string;
       ui?: boolean;
+      readOnly?: boolean;
+      scope?: string;
     }) => {
       const globalOpts = program.opts<{ vault?: string }>();
       const serverPath = path.join(
@@ -1374,6 +1382,8 @@ program
         args.push("--access-team-domain", opts.accessTeamDomain);
       if (opts.accessAud !== undefined) args.push("--access-aud", opts.accessAud);
       if (opts.ui) args.push("--ui");
+      if (opts.readOnly) args.push("--read-only");
+      if (opts.scope !== undefined) args.push("--scope", opts.scope);
       const child = spawn(process.execPath, [serverPath, ...args], { stdio: "inherit" });
       child.on("exit", (code, signal) =>
         process.exit(code ?? (signal ? 128 + os.constants.signals[signal] : 1)),

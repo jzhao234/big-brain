@@ -11,7 +11,8 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import express, { type NextFunction, type Request, type Response } from "express";
 import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import { createRemoteJWKSet, type JWTVerifyGetKey, errors as joseErrors, jwtVerify } from "jose";
-import type { Vault } from "../core/vault.js";
+import { SCOPE_NAME } from "../core/config.js";
+import { Vault } from "../core/vault.js";
 import { agentFromUserAgent } from "./agent.js";
 import { buildServer } from "./server.js";
 import { webUiRouter } from "./web-ui.js";
@@ -366,10 +367,10 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
     }),
   );
 
-  app.post("/mcp", async (req: Request, res: Response) => {
+  const serve = (target: Vault) => async (req: Request, res: Response) => {
     // Stateless: no request carries the client's name from its initialize,
     // so the User-Agent names who to credit for commits.
-    const server = buildServer(vault, { agent: agentFromUserAgent(req.get("user-agent")) });
+    const server = buildServer(target, { agent: agentFromUserAgent(req.get("user-agent")) });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -386,12 +387,42 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
       console.error("Remote MCP request failed:", error);
       if (!res.headersSent) jsonRpcError(res, 500, -32603, "Internal server error");
     }
+  };
+  app.post("/mcp", serve(vault));
+
+  // Each scope in brain.config.json is its own endpoint, limited to the
+  // scope's folders: a client configured with /mcp/<name> can't reach the
+  // rest of the vault, whatever it asks for. Opened on first use.
+  const scoped = new Map<string, Vault>();
+  app.post("/mcp/:scope", (req: Request, res: Response) => {
+    const name = String(req.params.scope);
+    // A server opened on one scope serves that scope at /mcp and nothing else.
+    if (
+      vault.scope !== undefined ||
+      !SCOPE_NAME.test(name) ||
+      !Object.hasOwn(vault.config.scopes, name)
+    ) {
+      return jsonRpcError(res, 404, -32000, "No such scope");
+    }
+    let target = scoped.get(name);
+    if (!target) {
+      try {
+        target = Vault.open(vault.dir, { scope: name, readOnly: vault.readOnly });
+      } catch (error) {
+        console.error(`Remote MCP scope ${name} failed to open:`, error);
+        return jsonRpcError(res, 500, -32603, "Internal server error");
+      }
+      scoped.set(name, target);
+    }
+    return serve(target)(req, res);
   });
 
   const methodNotAllowed = (_req: Request, res: Response) =>
     jsonRpcError(res, 405, -32000, "Method not allowed");
   app.get("/mcp", methodNotAllowed);
   app.delete("/mcp", methodNotAllowed);
+  app.get("/mcp/:scope", methodNotAllowed);
+  app.delete("/mcp/:scope", methodNotAllowed);
 
   // Everything else is the web UI, limited and signed in the same way as /mcp.
   if (options.ui) {

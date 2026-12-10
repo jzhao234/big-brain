@@ -1,5 +1,5 @@
 import { noteRepos, sameRepo, summaryHeading } from "./context.js";
-import { isGitRepo, lineChangeTimes, uncommittedFiles } from "./git.js";
+import { isGitRepo, lineChangeTimes, repoPrefix, uncommittedFiles } from "./git.js";
 import { projectStatus } from "./projects.js";
 import type { DoctorFinding, Heading, Note } from "./types.js";
 import { fencedLines, nameKey, todayISO } from "./util.js";
@@ -117,7 +117,14 @@ export function runDoctor(vault: Vault): DoctorFinding[] {
   // Uncommitted notes in an auto-commit vault: a commit that failed (e.g. a
   // held index.lock) or an edit made outside big-brain.
   if (vault.config.git.autoCommit) {
-    const dirty = uncommittedFiles(vault.dir);
+    // A scoped vault reports only files in its own folders (git lists paths
+    // from the repository's root).
+    const prefix = vault.include ? repoPrefix(vault.dir) : "";
+    const dirty = uncommittedFiles(vault.dir).filter(
+      (p) =>
+        vault.include === undefined ||
+        (prefix !== undefined && p.startsWith(prefix) && vault.inScope(p.slice(prefix.length))),
+    );
     if (dirty.length > 0) {
       findings.push({
         severity: "warning",

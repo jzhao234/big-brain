@@ -27,6 +27,15 @@ function lockPath(vaultDir: string, notePath: string): string {
  * lock. Falls back to the path as given when it can't be resolved.
  */
 export function canonicalNotePath(vaultDir: string, notePath: string): string {
+  return realNotePath(vaultDir, notePath) ?? notePath;
+}
+
+/**
+ * Where a note really is, relative to the real vault folder, with symlinks
+ * resolved; undefined when that is outside the vault or can't be worked out.
+ * For access checks, which must fail closed.
+ */
+export function realNotePath(vaultDir: string, notePath: string): string | undefined {
   try {
     const root = fs.realpathSync(vaultDir);
     const abs = path.join(vaultDir, notePath);
@@ -44,9 +53,9 @@ export function canonicalNotePath(vaultDir: string, notePath: string): string {
       return rel.split(path.sep).join("/");
     }
   } catch {
-    // A folder that doesn't exist yet: the given path is the only name it has.
+    // unresolvable (a dangling link, no permission): unknown
   }
-  return notePath;
+  return undefined;
 }
 
 /** Whether the process that wrote a lock token (`pid:uuid`) still exists on this machine. */

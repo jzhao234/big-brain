@@ -15,6 +15,8 @@ interface HttpCliOptions {
   accessTeamDomain?: string;
   accessAud?: string;
   ui?: boolean;
+  readOnly?: boolean;
+  scope?: string;
 }
 
 const program = new Command()
@@ -49,6 +51,11 @@ const program = new Command()
     process.env.BIG_BRAIN_MCP_ACCESS_AUD,
   )
   .option("--ui", "also serve the read-only web UI at / (needs --auth cloudflare-access)")
+  .option("--read-only", "serve only the tools that read; refuse every write")
+  .option(
+    "--scope <name>",
+    "serve only this scope from brain.config.json, at /mcp (and the UI), behind this server's own sign-in",
+  )
   .parse();
 
 const options = program.opts<HttpCliOptions>();
@@ -83,7 +90,7 @@ const allowedOrigins = splitList(options.allowedOrigins);
 
 try {
   const dir = resolveVault(options.vault);
-  const vault = new Vault(dir);
+  const vault = Vault.open(dir, { scope: options.scope, readOnly: options.readOnly });
   const app = createRemoteMcpApp(vault, {
     ...auth,
     host: options.host,
@@ -99,6 +106,14 @@ try {
     console.error(
       `big-brain remote MCP: http://${options.host}:${port}/mcp (auth: ${options.auth})`,
     );
+    if (vault.scope !== undefined) {
+      console.error(`scope ${vault.scope} only: ${(vault.include ?? []).join(", ")}`);
+    } else {
+      for (const name of Object.keys(vault.config.scopes)) {
+        console.error(`scope ${name}: http://${options.host}:${port}/mcp/${name}`);
+      }
+    }
+    if (options.readOnly) console.error("read-only: write tools are not offered");
     if (options.ui) console.error(`web UI: http://${options.host}:${port}/`);
     console.error(`vault at ${dir} (${vault.notes().length} notes)`);
   });
