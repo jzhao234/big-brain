@@ -190,6 +190,16 @@ Output is capped at `maxChars` (default 4000) and ends with a pointer to the vau
 
 Set `BIG_BRAIN_VAULT` for the hook, or add `--vault <dir>` to the command.
 
+### Session end: a reminder to log
+
+Saving still depends on the agent choosing to. `big-brain unlogged` closes the gap at the end of a turn: it lists the commits in the current repository, by you, that are newer than the last change to the note that owns the repository (or today's daily note when no note does). As a Claude Code `Stop` hook it asks the agent, once per batch of new commits, to add a Log line before it finishes:
+
+```json
+"hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "big-brain unlogged --format claude", "timeout": 20 } ] } ] }
+```
+
+The agent gets the commit subjects and the note's name, and decides what is worth a line; "nothing to add" is a fine answer, and it is not asked again about the same commits. Only commits from the session and the last day count, never merges or other people's commits, and the vault's own repository is skipped. The hook reads the session transcript for its start time only, writes nothing to the vault, and on any problem lets the agent stop. Run `big-brain unlogged` by hand to see the same list, or `--format json` for scripts.
+
 ## Skills
 
 Three skills wrap the tools into commands, for Claude Code and Antigravity (`/brain`) and Codex (`$brain`):
@@ -382,6 +392,7 @@ big-brain revert <note> --to H  put it back as it was after commit H (a new comm
 big-brain edit <note> --old T --new T   replace one exact passage (--all for every match)
 big-brain agents status|install|save|render   agent setup from the vault (see Agent profiles)
 big-brain ui                    browse the vault: graph, folders, link matrix (read-only)
+big-brain unlogged              your commits here that the vault hasn't recorded (a Stop hook)
 big-brain install-skills        add Claude Code skills  big-brain mcp   run the MCP server
 ```
 
