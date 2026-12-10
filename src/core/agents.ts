@@ -234,14 +234,18 @@ function toRel(p: string): string {
   return p.split(path.sep).join("/");
 }
 
-/** Names never saved into a vault and never linked: secrets, history, caches, databases. */
+/**
+ * Names never saved into a vault and never linked: secrets, history, caches,
+ * databases. Matched without regard to case: `.ENV` is as secret as `.env`,
+ * and on macOS and Windows `Auth.json` is the same file as `auth.json`.
+ */
 const DENY_BASENAME = [
-  /^\.credentials\.json$/,
-  /^auth\.json$/,
-  /^\.env(\..*)?$/,
-  /\.env$/,
-  /\.(sqlite|sqlite3|db)(-.*)?$/,
-  /^history(\..*)?$/,
+  /^\.credentials\.json$/i,
+  /^auth\.json$/i,
+  /^\.env(\..*)?$/i,
+  /\.env$/i,
+  /\.(sqlite|sqlite3|db)(-.*)?$/i,
+  /^history(\..*)?$/i,
 ];
 const DENY_TOP_DIRS = new Set([
   "projects",
@@ -268,8 +272,26 @@ const DENY_TOP_DIRS = new Set([
 
 function isDenied(rel: string): boolean {
   const parts = rel.split("/");
-  if (DENY_TOP_DIRS.has(parts[0] ?? "")) return true;
+  if (DENY_TOP_DIRS.has((parts[0] ?? "").toLowerCase())) return true;
   return parts.some((part) => DENY_BASENAME.some((re) => re.test(part)));
+}
+
+/** Two agent-folder paths that name the same file on a case-insensitive disk. */
+function sameName(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
+
+/**
+ * A path that differs from the agent's instructions file or skills folder
+ * only by case: on macOS and Windows it is that file or folder, so managing
+ * it as an ordinary file would bypass the rules for them.
+ */
+function caseVariant(p: AgentPaths, rel: string): string | null {
+  const { instructionsFile, skillsDir } = p.agent;
+  if (rel !== instructionsFile && sameName(rel, instructionsFile)) return instructionsFile;
+  const top = rel.split("/")[0] ?? "";
+  if (top !== skillsDir && sameName(top, skillsDir)) return skillsDir;
+  return null;
 }
 
 /** Normalize a user- or vault-supplied relative path; throws on escapes. */
@@ -282,13 +304,19 @@ export function normalizeRel(input: string): string {
 }
 
 function checkManageable(p: AgentPaths, rel: string, what: string): void {
-  if (p.agent.reserved.includes(rel)) {
+  if (p.agent.reserved.some((name) => sameName(name, rel))) {
     throw new Error(
       `${what}: ${rel} is ${p.agent.label}'s own settings or credentials file and is never managed as a file`,
     );
   }
   if (isDenied(rel)) {
     throw new Error(`${what}: ${rel} looks like a secret, history, cache, or database path`);
+  }
+  const variant = caseVariant(p, rel);
+  if (variant) {
+    throw new Error(
+      `${what}: ${rel} differs from ${p.agent.label}'s ${variant} only by case; use ${variant}`,
+    );
   }
 }
 
@@ -757,6 +785,8 @@ export interface SettingPlan {
   wanted: Json | undefined;
   /** For a conflict: the value was removed on this machine after big-brain set it. */
   deletedHere?: boolean;
+  /** For a conflict: it sits inside an object the vault now sets to a single value. */
+  insideConflict?: boolean;
 }
 
 /**
@@ -785,6 +815,10 @@ export function planSettings(
       }
     }
   }
+  // The other way round, an object here where the vault now wants a value is
+  // a shape conflict too, and nothing inside the object changes either:
+  // removing its children alone would leave an empty object behind.
+  const blocked: string[][] = [];
   const ids = [
     ...new Set([
       ...wanted.keys(),
@@ -807,6 +841,9 @@ export function planSettings(
       action = "conflict";
     } else if (replace && ancestors.has(id)) {
       action = "remove";
+    } else if (want !== undefined && leaf.kind === "key" && isPlainObject(cur)) {
+      action = replace ? "update" : "conflict";
+      if (!replace) blocked.push(leaf.path);
     } else if (want !== undefined) {
       if (cur === undefined) {
         // Never applied here: add it. Applied before and now missing: someone
@@ -823,7 +860,22 @@ export function planSettings(
     }
     plans.push({ id, leaf, action, current: cur, wanted: want, deletedHere });
   }
+  for (const plan of plans) {
+    const { leaf } = plan;
+    if (leaf.kind !== "key" || !blocked.some((keys) => isInside(leaf.path, keys))) continue;
+    // Even a setting gone from both sides stays recorded: dropping its record
+    // now would let a later install add back a value deleted here.
+    if (plan.action !== "conflict" && plan.action !== "ok") {
+      plan.action = "conflict";
+      plan.insideConflict = true;
+    }
+  }
   return plans;
+}
+
+/** Whether path lies strictly inside the setting at prefix. */
+function isInside(keys: string[], prefix: string[]): boolean {
+  return keys.length > prefix.length && prefix.every((key, i) => keys[i] === key);
 }
 
 /** Apply planned setting changes to a parsed settings object (returns a copy). */
@@ -859,22 +911,104 @@ interface HeaderSpan {
   end: number; // exclusive end of the table body
 }
 
+const isTomlHeader = (line: string) => /^\s*\[/.test(line);
+
+/** The dotted name of a `[table]` header line (not `[[array]]`), or null. */
+function tomlTableName(line: string): string | null {
+  if (/^\s*\[\[/.test(line)) return null;
+  const m = /^\s*\[\s*([A-Za-z0-9_\-.\s]+?)\s*\]\s*(#.*)?$/.exec(line);
+  return m ? (m[1] ?? "").replace(/\s*\.\s*/g, ".") : null;
+}
+
+/** Where a section ends: the next header line, or the end of the file. */
+function sectionEnd(lines: string[], header: number): number {
+  let end = header + 1;
+  while (end < lines.length && !isTomlHeader(lines[end] ?? "")) end++;
+  return end;
+}
+
 function findTableSpan(lines: string[], table: string[]): HeaderSpan | null {
-  const isHeader = (l: string) => /^\s*\[/.test(l);
   if (table.length === 0) {
-    const first = lines.findIndex(isHeader);
+    const first = lines.findIndex(isTomlHeader);
     return { start: -1, end: first === -1 ? lines.length : first };
   }
   const want = table.join(".");
-  for (let i = 0; i < lines.length; i++) {
-    const m = /^\s*\[\s*([A-Za-z0-9_\-.\s]+?)\s*\]\s*(#.*)?$/.exec(lines[i] ?? "");
-    if (!m || /^\s*\[\[/.test(lines[i] ?? "")) continue;
-    if ((m[1] ?? "").replace(/\s*\.\s*/g, ".") !== want) continue;
-    let end = i + 1;
-    while (end < lines.length && !isHeader(lines[end] ?? "")) end++;
-    return { start: i, end };
+  const start = lines.findIndex((line) => tomlTableName(line) === want);
+  return start === -1 ? null : { start, end: sectionEnd(lines, start) };
+}
+
+/** Add `line` at the end of a table's body, creating the table at the end if it is missing. */
+function insertTomlLine(lines: string[], table: string[], line: string): void {
+  const span = findTableSpan(lines, table);
+  if (!span) {
+    if (lines.length > 0 && lines[lines.length - 1] !== "") lines.push("");
+    lines.push(`[${table.join(".")}]`, line);
+    return;
   }
-  return null;
+  let at = span.end;
+  while (at > span.start + 1 && (lines[at - 1] ?? "").trim() === "") at--;
+  lines.splice(at, 0, line);
+}
+
+/**
+ * The key path a header line opens, `[table]` or `[[array]]`, quoted keys
+ * included; null for any other line.
+ */
+function tomlHeaderPath(line: string): string[] | null {
+  let parsed: unknown;
+  try {
+    parsed = parseToml(line.trim());
+  } catch {
+    return null;
+  }
+  const keys: string[] = [];
+  let cur = parsed;
+  while (isPlainObject(cur) && Object.keys(cur).length === 1) {
+    const key = Object.keys(cur)[0] as string;
+    keys.push(key);
+    const next: Json = cur[key] as Json;
+    cur = Array.isArray(next) ? next[0] : next;
+  }
+  return keys.length > 0 ? keys : null;
+}
+
+/**
+ * The lines that really open a section: a line starting with `[` counts only
+ * when everything before it parses, so a `[` line inside a multi-line string
+ * or array is never taken for a header.
+ */
+function sectionHeaders(lines: string[]): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!isTomlHeader(lines[i] ?? "")) continue;
+    try {
+      parseToml(`${lines.slice(0, i).join("\n")}\n`);
+      out.push(i);
+    } catch {
+      // inside a value
+    }
+  }
+  return out;
+}
+
+/** Remove the sections of a table and of everything below it, arrays of tables included. */
+function removeTableSections(lines: string[], table: string[]): void {
+  for (;;) {
+    const headers = sectionHeaders(lines);
+    const n = headers.findIndex((i) => {
+      const keys = tomlHeaderPath(lines[i] ?? "");
+      return keys !== null && keys.length >= table.length && table.every((k, j) => keys[j] === k);
+    });
+    if (n === -1) return;
+    const start = headers[n] as number;
+    const end = headers[n + 1] ?? lines.length;
+    const wasLast = end === lines.length;
+    lines.splice(start, end - start);
+    // A section that ended the file leaves the blank lines that led into it.
+    if (wasLast) {
+      while (lines.length > 0 && (lines[lines.length - 1] ?? "").trim() === "") lines.pop();
+    }
+  }
 }
 
 /**
@@ -886,9 +1020,18 @@ function findTableSpan(lines: string[], table: string[]): HeaderSpan | null {
 export function editToml(text: string, plans: SettingPlan[]): string {
   const before = parseToml(text) as Record<string, Json>;
   const lines = text === "" ? [] : text.replace(/\n$/, "").split("\n");
+  // Tables the vault turns into a single value go whole, so the keys inside
+  // them need no removal of their own (an array of tables has no key line).
+  const replacedTables = plans.flatMap((plan) =>
+    plan.action === "update" && plan.leaf.kind === "key" && isPlainObject(getAt(before, plan.leaf))
+      ? [plan.leaf.path]
+      : [],
+  );
   for (const plan of orderedPlans(plans)) {
     if (plan.leaf.kind !== "key") continue;
     if (!["add", "update", "remove"].includes(plan.action)) continue;
+    const leafPath = plan.leaf.path;
+    if (plan.action === "remove" && replacedTables.some((t) => isInside(leafPath, t))) continue;
     const table = plan.leaf.path.slice(0, -1);
     const key = plan.leaf.path[plan.leaf.path.length - 1] as string;
     if (!plan.leaf.path.every((k) => BARE_KEY.test(k))) {
@@ -898,20 +1041,21 @@ export function editToml(text: string, plans: SettingPlan[]): string {
     }
     let span = findTableSpan(lines, table);
     if (plan.action === "add") {
-      const line = tomlLine(key, plan.wanted as Json);
-      if (!span) {
-        if (lines.length > 0 && lines[lines.length - 1] !== "") lines.push("");
-        lines.push(`[${table.join(".")}]`, line);
-        continue;
-      }
-      let at = span.end;
-      while (at > span.start + 1 && (lines[at - 1] ?? "").trim() === "") at--;
-      lines.splice(at, 0, line);
+      insertTomlLine(lines, table, tomlLine(key, plan.wanted as Json));
+      continue;
+    }
+    const keyRe = new RegExp(`^\\s*${key.replace(/[-]/g, "\\-")}\\s*=`);
+    const idx = span
+      ? lines.findIndex((l, i) => i > span!.start && i < span!.end && keyRe.test(l))
+      : -1;
+    if (idx === -1 && plan.action === "update" && isPlainObject(getAt(before, plan.leaf))) {
+      // A table becomes a value: drop its sections, then write the value
+      // where an added key would go.
+      removeTableSections(lines, plan.leaf.path);
+      insertTomlLine(lines, table, tomlLine(key, plan.wanted as Json));
       continue;
     }
     if (!span) throw new Error(`Cannot find [${table.join(".")}] to edit ${key}`);
-    const keyRe = new RegExp(`^\\s*${key.replace(/[-]/g, "\\-")}\\s*=`);
-    const idx = lines.findIndex((l, i) => i > span!.start && i < span!.end && keyRe.test(l));
     if (idx === -1) throw new Error(`Cannot find the line for ${plan.leaf.path.join(".")}`);
     if (plan.action === "update") lines[idx] = tomlLine(key, plan.wanted as Json);
     else lines.splice(idx, 1);
