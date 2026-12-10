@@ -49,7 +49,7 @@ import {
 import { defaultClaudeSkillsDir, installSkills } from "../core/skills.js";
 import { addTask, completeTask, listTasks, type TaskStatus, updateTask } from "../core/tasks.js";
 import type { TaskItem } from "../core/types.js";
-import { LOOKBACK_MS, stopHookDecision, unloggedWork } from "../core/unlogged.js";
+import { LOOKBACK_MS, plainText, stopHookDecision, unloggedWork } from "../core/unlogged.js";
 import { todayISO } from "../core/util.js";
 import { Vault } from "../core/vault.js";
 import { PACKAGE_NAME, VERSION } from "../core/version.js";
@@ -848,9 +848,13 @@ program
         );
       const where = work.note
         ? `${work.note.title} (${work.note.path})`
-        : `${work.daily} (no owning note)`;
+        : work.owners
+          ? `${work.daily} and the notes that list it (${work.owners.map((o) => o.path).join(", ")})`
+          : `${work.daily} (no owning note)`;
       console.log(pc.bold(`${work.commits.length} commit(s) in ${work.repo} newer than ${where}:`));
-      for (const c of work.commits) console.log(`  ${pc.dim(c.hash.slice(0, 7))} ${c.subject}`);
+      for (const c of work.commits) {
+        console.log(`  ${pc.dim(c.hash.slice(0, 7))} ${plainText(c.subject)}`);
+      }
     } catch (err) {
       fail(err);
     }

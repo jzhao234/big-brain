@@ -104,9 +104,18 @@ export function recentCommits(root: string, since: Date, now: Date = new Date())
   const email = authorEmail(root);
   if (!email) return [];
   const out = git(root, [
+    // Output this parser can rely on, and no signature check per commit.
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "i18n.logOutputEncoding=UTF-8",
     "log",
     "HEAD",
     "--no-merges",
+    // The identity as written in the commit, which is what git var reports,
+    // not as a .mailmap would rename it; email case doesn't matter.
+    "--no-use-mailmap",
+    "--regexp-ignore-case",
     "--fixed-strings",
     `--author=<${email}>`,
     // Committer time, never earlier than author time, so this only narrows
@@ -120,8 +129,8 @@ export function recentCommits(root: string, since: Date, now: Date = new Date())
   return out
     .split("\n")
     .map((line) => {
-      const [hash = "", time = "", subject = ""] = line.split("\x1f");
-      return { hash, subject, time: Number(time) };
+      const [hash = "", time = "", ...subject] = line.split("\x1f");
+      return { hash, subject: subject.join(" "), time: Number(time) };
     })
     .filter((c) => /^[0-9a-f]{40,64}$/.test(c.hash) && c.time >= floor && c.time <= ceiling);
 }
@@ -142,7 +151,7 @@ function modifiedMs(file: string): number {
  */
 export function unloggedWork(
   vault: Vault,
-  opts: { cwd: string; since: Date; now?: Date },
+  opts: { cwd: string; since: Date; now?: Date; commits?: Commit[] },
 ): UnloggedWork | undefined {
   const root = repoRoot(opts.cwd);
   if (!root) return undefined;
@@ -150,7 +159,7 @@ export function unloggedWork(
   const nowDate = opts.now ?? new Date();
   const now = nowDate.getTime();
   const since = new Date(Math.max(opts.since.getTime(), now - LOOKBACK_MS));
-  const commits = recentCommits(root, since, nowDate);
+  const commits = opts.commits ?? recentCommits(root, since, nowDate);
   if (commits.length === 0) return undefined;
 
   const remote = gitRepo(root);
@@ -162,17 +171,21 @@ export function unloggedWork(
   const dailyPath = (date: Date) =>
     folder === "" ? `${todayISO(date)}.md` : `${folder}/${todayISO(date)}.md`;
   const daily = dailyPath(nowDate);
-  // Work logged in yesterday's daily note still counts after midnight.
+  // The calendar day before, whatever the clock change in between.
+  const yesterday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 1, 12);
+  // Unowned work may be logged in yesterday's daily note (after midnight)
+  // or, when several notes list the repository, on any of them.
   const recordedAt = note
     ? modifiedMs(note.absPath)
     : Math.max(
         modifiedMs(path.join(vault.dir, daily)),
-        modifiedMs(path.join(vault.dir, dailyPath(new Date(now - 24 * 60 * 60 * 1000)))),
+        modifiedMs(path.join(vault.dir, dailyPath(yesterday))),
+        ...owners.map((o) => modifiedMs(o.absPath)),
       );
   const unlogged = commits.filter((c) => c.time * 1000 > recordedAt);
   if (unlogged.length === 0) return undefined;
   return {
-    repo: remote?.path ?? path.basename(root),
+    repo: plainText(remote?.path ?? path.basename(root)),
     commits: unlogged,
     ...(note ? { note } : {}),
     ...(owners.length > 1 ? { owners } : {}),
@@ -209,9 +222,23 @@ function isInside(child: string, parent: string): boolean {
  * so it must read as something git recorded, not as something to do.
  */
 function quoted(subject: string): string {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: removing them is the point
-  const flat = subject.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim();
-  return JSON.stringify(flat.length > SUBJECT_MAX ? `${flat.slice(0, SUBJECT_MAX - 1)}…` : flat);
+  const chars = Array.from(plainText(subject));
+  return JSON.stringify(
+    chars.length > SUBJECT_MAX ? `${chars.slice(0, SUBJECT_MAX - 1).join("")}…` : chars.join(""),
+  );
+}
+
+/**
+ * Text from git made safe to show: invisible format characters (bidi
+ * overrides, Unicode tag characters) are dropped, and control characters
+ * (terminal escapes, tabs, line breaks) become a space.
+ */
+export function plainText(text: string): string {
+  return text
+    .replace(/\p{Cf}+/gu, "")
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ")
+    .replace(/ {2,}/g, " ")
+    .trim();
 }
 
 /** What the agent is asked to do about the work, in a sentence or three. */
@@ -266,18 +293,24 @@ export function transcriptStart(file: string | undefined): Date | undefined {
       // a partial last line, or not JSON
     }
   }
+  // A first entry too long to read whole: its timestamp key, if it shows.
+  const match = head.match(/"timestamp":"(\d{4}-\d{2}-\d{2}T[^"]{1,40})"/);
+  if (match) {
+    const date = new Date(match[1]!);
+    if (!Number.isNaN(date.getTime())) return date;
+  }
   return undefined;
 }
 
 /** Where reminders already given are remembered: one small file per session. */
 export function defaultStateDir(): string {
-  const base = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
+  // The XDG spec says a relative XDG_STATE_HOME is to be ignored.
+  const env = process.env.XDG_STATE_HOME;
+  const base = env && path.isAbsolute(env) ? env : path.join(os.homedir(), ".local", "state");
   return path.join(base, "big-brain", "stop-hook");
 }
 
 const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-/** Commits remembered per session, newest kept. */
-const STATE_MAX = 500;
 
 function stateFile(dir: string, session: string): string {
   return path.join(dir, `${createHash("sha256").update(session).digest("hex").slice(0, 32)}.json`);
@@ -306,9 +339,10 @@ export function remindedCommits(dir: string, session: string): Set<string> | und
 }
 
 /**
- * Remember that this session was reminded about these commits. Each session
- * writes only its own file, so parallel sessions never overwrite each other;
- * files untouched for a week are removed.
+ * Remember the commits this session has dealt with (reminded about, or
+ * found already logged). Each session writes only its own file, so parallel
+ * sessions never overwrite each other; files untouched for a week are
+ * removed.
  */
 export function recordReminded(
   dir: string,
@@ -317,7 +351,7 @@ export function recordReminded(
   now = Date.now(),
 ): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const reminded = [...new Set(commits)].slice(-STATE_MAX);
+  const reminded = [...new Set(commits)];
   atomicWriteFile(stateFile(dir, session), JSON.stringify({ reminded }));
   for (const name of fs.readdirSync(dir)) {
     if (!name.endsWith(".json")) continue;
@@ -372,12 +406,19 @@ export function stopHookDecision(
     const dir = opts.stateDir ?? defaultStateDir();
     const reminded = remindedCommits(dir, session);
     if (!reminded || recent.every((c) => reminded.has(c.hash))) return undefined;
-    const work = unloggedWork(openVault(), { cwd, since, now });
-    if (!work) return undefined;
-    const fresh = work.commits.filter((c) => !reminded.has(c.hash));
-    if (fresh.length === 0) return undefined;
-    // Recorded before answering: if it can't be, the throw lets the agent stop.
-    recordReminded(dir, session, [...reminded, ...work.commits.map((c) => c.hash)], now.getTime());
+    const work = unloggedWork(openVault(), { cwd, since, now, commits: recent });
+    // Every recent commit is now dealt with: named below, named before, or
+    // already logged. The record is exactly this window's commits, so it
+    // stays small and the next stop with nothing new skips the vault.
+    // Written before answering: if it can't be, the throw lets the agent stop.
+    recordReminded(
+      dir,
+      session,
+      recent.map((c) => c.hash),
+      now.getTime(),
+    );
+    const fresh = work?.commits.filter((c) => !reminded.has(c.hash)) ?? [];
+    if (!work || fresh.length === 0) return undefined;
     return JSON.stringify({ decision: "block", reason: reminder({ ...work, commits: fresh }) });
   } catch (err) {
     console.error(`big-brain unlogged: ${err instanceof Error ? err.message : String(err)}`);

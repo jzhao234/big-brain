@@ -4,7 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { initVault } from "../src/core/scaffold.js";
-import { reminder, stopHookDecision, transcriptStart, unloggedWork } from "../src/core/unlogged.js";
+import {
+  defaultStateDir,
+  reminder,
+  stopHookDecision,
+  transcriptStart,
+  unloggedWork,
+} from "../src/core/unlogged.js";
 import { todayISO } from "../src/core/util.js";
 import { Vault } from "../src/core/vault.js";
 
@@ -137,6 +143,15 @@ describe("unloggedWork", () => {
     const work = unloggedWork(new Vault(vaultDir), { cwd: repo, since: new Date(0), now })!;
     expect(work.commits.map((c) => c.subject)).toEqual(["detached work", "base"]);
     expect(work.commits[0]!.hash).toBe(detached);
+  });
+
+  it("matches the configured email as written, whatever .mailmap or letter case says", () => {
+    fs.writeFileSync(path.join(repo, ".mailmap"), "Jun <jun@company.com> <me@example.com>\n");
+    const mapped = commit("behind a mailmap", ago(6));
+    git(["config", "user.email", "Me@Example.COM"]);
+    const upper = commit("upper-case config", ago(5), "Me@Example.COM");
+    const work = unloggedWork(new Vault(vaultDir), { cwd: repo, since: new Date(0), now })!;
+    expect(work.commits.map((c) => c.hash)).toEqual([upper, mapped]);
   });
 
   it("finds commits by the identity git commits as (author.email)", () => {
@@ -298,10 +313,69 @@ describe("the Stop hook", () => {
     expect(opened).toBe(1);
   });
 
+  it("skips the vault on later stops once commits are logged", () => {
+    const note = owningNote();
+    touch(note, ago(120));
+    commit("logged right away", ago(30));
+    touch(note, ago(20));
+    let opened = 0;
+    const counting = () => {
+      opened++;
+      return new Vault(vaultDir);
+    };
+    const input = { session_id: "l", cwd: repo, transcript_path: transcript(60) };
+    for (let i = 0; i < 3; i++) {
+      expect(stopHookDecision(input, counting, { stateDir, now })).toBeUndefined();
+    }
+    expect(opened).toBe(1);
+  });
+
+  it("counts work logged on any of several notes that list the repository", () => {
+    touch(owningNote("projects/A.md"), ago(100));
+    const b = owningNote("projects/B.md");
+    touch(b, ago(100));
+    commit("work", ago(30));
+    touch(b, ago(10));
+    expect(decide({ session_id: "m", cwd: repo, transcript_path: transcript(60) })).toBeUndefined();
+  });
+
+  it("removes invisible and control characters from subjects, cutting whole characters", () => {
+    commit(`ok \u202ereversed\u{e0041}\u{e0042} done`, ago(6));
+    commit(`${"a".repeat(98)}\u{1f680} tail`, ago(5));
+    const { reason } = JSON.parse(
+      decide({ session_id: "u", cwd: repo, transcript_path: transcript(60) })!,
+    );
+    expect(reason).toContain('"ok reversed done"');
+    expect(reason).not.toMatch(/[\u202e\u{e0041}]/u);
+    expect(reason).toContain(`${"a".repeat(98)}\u{1f680}…`);
+    expect(reason.isWellFormed()).toBe(true);
+  });
+
   it("reads the session start from the transcript's first timestamp", () => {
     const file = transcript(45);
     expect(transcriptStart(file)?.getTime()).toBe(ago(45) * 1000);
     expect(transcriptStart(path.join(root, "none.jsonl"))).toBeUndefined();
     expect(transcriptStart(undefined)).toBeUndefined();
+    // A first turn too long to read whole still gives its timestamp.
+    const big = path.join(root, "big.jsonl");
+    const ts = new Date(ago(30) * 1000).toISOString();
+    fs.writeFileSync(
+      big,
+      `{"type":"summary"}\n{"timestamp":"${ts}","message":"${"x".repeat(300 * 1024)}"}\n`,
+    );
+    expect(transcriptStart(big)?.toISOString()).toBe(ts);
+  });
+
+  it("ignores a relative XDG_STATE_HOME, as the spec says", () => {
+    const saved = process.env.XDG_STATE_HOME;
+    try {
+      process.env.XDG_STATE_HOME = "relative/state";
+      expect(path.isAbsolute(defaultStateDir())).toBe(true);
+      process.env.XDG_STATE_HOME = "/abs/state";
+      expect(defaultStateDir()).toBe(path.join("/abs/state", "big-brain", "stop-hook"));
+    } finally {
+      if (saved === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = saved;
+    }
   });
 });
