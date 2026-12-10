@@ -40,6 +40,10 @@ export interface MemImportResult {
   attachments: MemImportItem[];
   /** Tags made from collections. */
   collections: string[];
+  /** Notes named apart from their title to keep names unique (" (Mem)", " 2"). */
+  renamed: number;
+  /** Where Mem's own report of what it couldn't export went, if there was one. */
+  report?: string;
   /** Relative links whose target isn't in the export, left as written: `from → target`. */
   unresolvedLinks: string[];
   /** Export entries not imported: links, special files, unreadable or unparsable ones. */
@@ -255,21 +259,51 @@ interface Planned {
   renamed: boolean;
 }
 
+/** A title or file name as a file name the vault will see on every system. */
+function fileStem(name: string): string {
+  // A leading dot would hide the note from the vault (and from Obsidian).
+  const stem = safeFilename(name).replace(/^[.\s]+/, "");
+  // Windows reserves these names whatever the extension.
+  return /^(con|prn|aux|nul|com\d|lpt\d)$/i.test(stem) ? `${stem} note` : stem;
+}
+
+/** `base` with " n" added before `ext`, its last segment kept under the 255-byte name limit. */
+function numbered(base: string, n: number, ext: string): string {
+  const suffix = n === 1 ? "" : ` ${n}`;
+  const slash = base.lastIndexOf("/");
+  const dir = base.slice(0, slash + 1);
+  let name = base.slice(slash + 1);
+  while (name !== "" && Buffer.byteLength(name + suffix + ext) > 240)
+    name = [...name].slice(0, -1).join("");
+  return `${dir}${name}${suffix}${ext}`;
+}
+
+/** NFC and lower case: macOS can hand back file names in NFD, and links may differ in case. */
+function pathKey(p: string): string {
+  return p.normalize("NFC").toLowerCase();
+}
+
 /**
  * Plan an import, then write it unless `dryRun`. Nothing in the vault is
  * replaced: a planned file that already exists is reported and skipped.
+ * A dry run makes the same checks as a real one.
  */
 export function importMem(
   vault: Vault,
   source: string,
-  opts: { folder?: string; dryRun?: boolean } = {},
+  opts: {
+    folder?: string;
+    dryRun?: boolean;
+    onProgress?: (done: number, total: number) => void;
+  } = {},
 ): MemImportResult {
   const folder = toPosix(opts.folder ?? MEM_DEFAULT_FOLDER).replace(/^\/+|\/+$/g, "");
   if (folder === "" || folder.split("/").some((s) => s === ".." || s === "." || s === "")) {
     throw new Error(`Import folder must be a plain folder inside the vault: ${opts.folder}`);
   }
   const exp = readMemExport(source);
-  const unresolved: string[] = [];
+  // A collection's links are read twice (for tags, then rewritten): report each once.
+  const unresolved = new Set<string>();
   const taken = (rel: string) => {
     try {
       fs.lstatSync(path.join(vault.dir, rel));
@@ -302,19 +336,19 @@ export function importMem(
   // a file that isn't this note's earlier import, gets " 2", " 3".
   const used = new Set<string>();
   const place = (doc: MemDoc, dir: string, title: string): Planned => {
-    let base = safeFilename(title) || safeFilename(doc.stem) || "Untitled";
+    const natural = fileStem(title) || fileStem(doc.stem) || "Untitled";
+    let base = natural;
     if (reserved.has(nameKey(base)) || reserved.has(nameKey(title))) base = `${base} (Mem)`;
     const free = (stem: string) => {
       const rel = `${dir}/${stem}.md`;
       if (used.has(nameKey(stem)) || reserved.has(nameKey(stem))) return false;
       return !taken(rel) || stamped.get(nameKey(rel)) === doc.from;
     };
-    let stem = base;
-    for (let n = 2; !free(stem); n++) stem = `${base} ${n}`;
+    let stem = numbered(base, 1, "");
+    for (let n = 2; !free(stem); n++) stem = numbered(base, n, "");
     used.add(nameKey(stem));
     // Renamed to stay unique: the title follows, so links by title stay unambiguous.
-    const renamed = stem !== (safeFilename(title) || safeFilename(doc.stem) || "Untitled");
-    return { doc, to: `${dir}/${stem}.md`, link: stem, title, tags: [], renamed };
+    return { doc, to: `${dir}/${stem}.md`, link: stem, title, tags: [], renamed: stem !== natural };
   };
   const notes = exp.notes.map((doc) => place(doc, folder, titleOf(doc)));
   const collections = exp.collections.map((doc) =>
@@ -324,38 +358,51 @@ export function importMem(
   // Its own heading ("Export report") would otherwise be its title.
   if (report) report.renamed = true;
   const all = [...notes, ...collections, ...(report ? [report] : [])];
+  const noteSet = new Set(notes);
 
-  const byFrom = new Map(all.map((p) => [p.doc.from, p]));
-  const byFromLower = new Map(all.map((p) => [p.doc.from.toLowerCase(), p]));
-  const byName = new Map<string, Planned>();
+  const byFrom = new Map(all.map((p) => [pathKey(p.doc.from), p]));
+  // Every name a [[link]] in the export may use for a note: its title, file
+  // name, Mem id, and path inside the export. A name several notes share
+  // (fifty "Weekly Standup" meetings) is ambiguous and never guessed at.
+  const byName = new Map<string, Set<Planned>>();
   for (const p of notes) {
-    for (const name of [p.title, p.doc.stem]) {
-      if (!byName.has(nameKey(name))) byName.set(nameKey(name), p);
+    const inExport = p.doc.from.replace(/\.md$/i, "");
+    const names = [p.title, p.doc.stem, inExport, inExport.replace(/^notes\//, "")];
+    if (typeof p.doc.extra?.mem_id === "string") names.push(p.doc.extra.mem_id);
+    for (const name of names) {
+      const key = nameKey(name.normalize("NFC"));
+      byName.set(key, (byName.get(key) ?? new Set()).add(p));
     }
   }
+  const named = (name: string): Planned | "ambiguous" | undefined => {
+    const hits = byName.get(nameKey(name.normalize("NFC")));
+    if (!hits) return undefined;
+    return hits.size === 1 ? [...hits][0] : "ambiguous";
+  };
 
   // Attachments and any other non-note file keep their export path under
-  // the folder. A different file already there gets " 2", " 3".
+  // the folder. A different file already there, or one differing only in
+  // letter case (the same file on macOS and Windows), gets " 2", " 3".
   const attachments = new Map<string, string>();
+  const attachedKeys = new Set<string>();
   for (const rel of [...exp.files.keys()].sort()) {
     const ext = path.posix.extname(rel);
     const base = `${folder}/${rel.slice(0, rel.length - ext.length)}`;
-    let to = `${base}${ext}`;
-    for (let n = 2; taken(to) && !sameFile(path.join(vault.dir, to), exp.files.get(rel)!); n++) {
-      to = `${base} ${n}${ext}`;
-    }
+    const clash = (to: string) =>
+      attachedKeys.has(pathKey(to)) ||
+      (taken(to) && !sameFile(path.join(vault.dir, to), exp.files.get(rel)!));
+    let to = numbered(base, 1, ext);
+    for (let n = 2; clash(to); n++) to = numbered(base, n, ext);
+    attachedKeys.add(pathKey(to));
     attachments.set(rel, to);
   }
+  const byAttachment = new Map([...attachments].map(([rel, to]) => [pathKey(rel), to]));
 
-  const resolveTarget = (fromDir: string, target: string) => {
+  const resolveTarget = (fromDir: string, target: string): Planned | string | undefined => {
     const resolved = path.posix.normalize(path.posix.join(fromDir, target));
     if (resolved.startsWith("../") || resolved === "..") return undefined;
-    return (
-      byFrom.get(resolved) ??
-      byFromLower.get(resolved.toLowerCase()) ??
-      byFrom.get(`${resolved}.md`) ??
-      attachments.get(resolved)
-    );
+    const key = pathKey(resolved);
+    return byFrom.get(key) ?? byFrom.get(`${key}.md`) ?? byAttachment.get(key);
   };
 
   // Collections → tags on the notes they link to.
@@ -365,22 +412,31 @@ export function importMem(
     if (!collectionTags.includes(tag)) collectionTags.push(tag);
     c.tags.push(tag);
     forEachLink(c.doc.body, (link) => {
-      const member =
-        link.kind === "wiki"
-          ? byName.get(nameKey(link.target))
-          : (() => {
-              const hit = link.relative ? resolveTarget(c.doc.dir, link.relative) : undefined;
-              return typeof hit === "object" ? hit : undefined;
-            })();
-      if (member && notes.includes(member) && !member.tags.includes(tag)) member.tags.push(tag);
+      let member: Planned | "ambiguous" | string | undefined;
+      if (link.kind === "wiki") member = named(link.target);
+      else if (link.relative !== undefined) member = resolveTarget(c.doc.dir, link.relative);
+      if (member === "ambiguous") {
+        unresolved.add(`${c.doc.from} → ${link.raw} (several notes have this name)`);
+      } else if (typeof member === "object" && noteSet.has(member) && !member.tags.includes(tag)) {
+        member.tags.push(tag);
+      }
       return undefined;
     });
   }
 
   const render = (p: Planned): string => {
+    const relativeHref = (hit: Planned | string) => {
+      const to = typeof hit === "object" ? hit.to : hit;
+      const rel = path.posix.relative(path.posix.dirname(p.to), to);
+      return rel.split("/").map(encodePathSegment).join("/");
+    };
     const body = forEachLink(p.doc.body, (link) => {
       if (link.kind === "wiki") {
-        const target = byName.get(nameKey(link.target));
+        const target = named(link.target);
+        if (target === "ambiguous") {
+          unresolved.add(`${p.doc.from} → ${link.raw} (several notes have this name)`);
+          return undefined;
+        }
         if (!target || target.link === link.target) return undefined;
         // Keep the words the reader saw.
         const alias = link.alias ?? `|${link.target}`;
@@ -389,21 +445,24 @@ export function importMem(
       if (link.relative === undefined) return undefined;
       const hit = resolveTarget(p.doc.dir, link.relative);
       if (hit === undefined) {
-        unresolved.push(`${p.doc.from} → ${link.raw}`);
+        unresolved.add(`${p.doc.from} → ${link.raw}`);
         return undefined;
       }
+      const fragment = link.fragment !== undefined ? `#${link.fragment}` : "";
+      if (link.kind !== "markdown") {
+        // These forms need a path, not a wikilink.
+        return link.rebuild(`${relativeHref(hit)}${fragment}`);
+      }
       if (typeof hit === "object") {
-        const heading = link.fragment ? `#${link.fragment}` : "";
         const alias =
           link.text !== "" && link.text !== hit.link ? `|${link.text.replace(/\|/g, "-")}` : "";
-        return `${link.embed ? "!" : ""}[[${hit.link}${heading}${alias}]]`;
+        return `${link.embed ? "!" : ""}[[${hit.link}${fragment}${alias}]]`;
       }
-      const rel = path.posix.relative(path.posix.dirname(p.to), hit);
-      const href = rel.split("/").map(encodePathSegment).join("/");
-      return `${link.embed ? "!" : ""}[${link.text}](${href}${link.fragment ? `#${link.fragment}` : ""}${link.title})`;
+      return `${link.embed ? "!" : ""}[${link.text}](${relativeHref(hit)}${fragment}${link.title})`;
     });
     const existing = asStringArray(p.doc.data.tags).map((t) => t.replace(/^#/, ""));
-    const tags = [...existing, ...p.tags.filter((t) => !existing.map(nameKey).includes(t))];
+    const existingKeys = new Set(existing.map(nameKey));
+    const tags = [...existing, ...p.tags.filter((t) => !existingKeys.has(t))];
     const data: Record<string, unknown> = {
       ...p.doc.data,
       // A renamed note's title follows its file name, keeping Mem's in mem_title.
@@ -419,55 +478,64 @@ export function importMem(
   };
 
   const rendered = all.map((p) => ({ plan: p, content: render(p) }));
-  for (const p of all)
+  for (const p of all) {
     if (p.doc.badFrontmatter) exp.skipped.push(`${p.doc.from} (frontmatter kept as text)`);
+  }
 
-  const result: MemImportResult = {
+  const count = notes.length;
+  const written = vault.addFiles(
+    [
+      ...rendered.map(({ plan, content }) => ({ path: plan.to, content })),
+      ...[...attachments].map(([from, to]) => ({ path: to, copyFrom: exp.files.get(from)! })),
+    ],
+    `big-brain: import ${count} note${count === 1 ? "" : "s"} from Mem into ${folder}`,
+    { dryRun: opts.dryRun, onProgress: opts.onProgress },
+  );
+  const added = new Set(written.added);
+  const status = (to: string): MemImportItem["status"] => (added.has(to) ? "add" : "exists");
+  return {
     layout: exp.layout,
     folder,
     notes: rendered.map(({ plan }) => ({
       from: plan.doc.from,
       to: plan.to,
-      status: taken(plan.to) ? "exists" : "add",
+      status: status(plan.to),
     })),
-    attachments: [...attachments].map(([from, to]) => ({
-      from,
-      to,
-      status: taken(to) ? "exists" : "add",
-    })),
+    attachments: [...attachments].map(([from, to]) => ({ from, to, status: status(to) })),
     collections: collectionTags,
-    unresolvedLinks: unresolved,
+    renamed: all.filter((p) => p.renamed && p !== report).length,
+    report: report?.to,
+    unresolvedLinks: [...unresolved],
     skipped: exp.skipped,
     dryRun: opts.dryRun === true,
   };
-  if (opts.dryRun) return result;
-
-  const count = result.notes.length;
-  const written = vault.addFiles(
-    [
-      ...rendered.map(({ plan, content }) => ({ path: plan.to, content })),
-      ...[...attachments].map(([from, to]) => ({
-        path: to,
-        content: () => fs.readFileSync(exp.files.get(from)!),
-      })),
-    ],
-    `big-brain: import ${count} note${count === 1 ? "" : "s"} from Mem into ${folder}`,
-  );
-  const added = new Set(written.added);
-  for (const item of [...result.notes, ...result.attachments]) {
-    item.status = added.has(item.to) ? "add" : "exists";
-  }
-  return result;
 }
 
-/** Same bytes in both files (a symlink in the vault never counts as the same). */
+/**
+ * Same bytes in both files, compared a block at a time so a large file is
+ * never read whole (a symlink in the vault never counts as the same).
+ */
 function sameFile(inVault: string, inExport: string): boolean {
+  let a: number | undefined;
+  let b: number | undefined;
   try {
-    const a = fs.lstatSync(inVault);
-    if (!a.isFile() || a.size !== fs.statSync(inExport).size) return false;
-    return fs.readFileSync(inVault).equals(fs.readFileSync(inExport));
+    const stat = fs.lstatSync(inVault);
+    if (!stat.isFile() || stat.size !== fs.statSync(inExport).size) return false;
+    a = fs.openSync(inVault, "r");
+    b = fs.openSync(inExport, "r");
+    const bufA = Buffer.alloc(1 << 16);
+    const bufB = Buffer.alloc(1 << 16);
+    for (;;) {
+      const n = fs.readSync(a, bufA, 0, bufA.length, null);
+      const m = fs.readSync(b, bufB, 0, bufB.length, null);
+      if (n !== m || !bufA.subarray(0, n).equals(bufB.subarray(0, m))) return false;
+      if (n === 0) return true;
+    }
   } catch {
     return false;
+  } finally {
+    if (a !== undefined) fs.closeSync(a);
+    if (b !== undefined) fs.closeSync(b);
   }
 }
 
@@ -476,6 +544,13 @@ function encodePathSegment(segment: string): string {
     /[()]/g,
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
   );
+}
+
+/** Where a link points, split up: the decoded relative path (if it is one) and the #fragment. */
+interface Href {
+  /** The path, decoded, when it is relative (no scheme, not `/` or `#`); any ?query dropped. */
+  relative?: string;
+  fragment?: string;
 }
 
 type Link =
@@ -487,22 +562,42 @@ type Link =
       heading?: string;
       alias?: string;
     }
-  | {
+  | (Href & {
       kind: "markdown";
       raw: string;
       embed: boolean;
       text: string;
-      /** The path part, decoded, when it is relative (no scheme, not `/` or `#`). */
-      relative?: string;
-      fragment?: string;
       /** A link title, with its leading space, as written. */
       title: string;
-    };
+    })
+  | (Href & {
+      /** `[label]: path` (a reference definition) or an HTML `src`/`href` attribute. */
+      kind: "reference" | "html";
+      raw: string;
+      /** The same text pointing at `href` instead. */
+      rebuild: (href: string) => string;
+    });
 
-// A code span, a wikilink, or an inline markdown link (target in <>, or without
-// spaces and with balanced parentheses, as CommonMark allows).
+function parseHref(written: string): Href {
+  const href = written.replace(/^<|>$/g, "");
+  const hash = href.indexOf("#");
+  const pathPart = (hash === -1 ? href : href.slice(0, hash)).replace(/\?.*$/, "");
+  const fragment = hash === -1 ? undefined : href.slice(hash + 1);
+  const relative =
+    pathPart === "" || /^[a-z][a-z0-9+.-]*:/i.test(pathPart) || pathPart.startsWith("/")
+      ? undefined
+      : decodeSafe(pathPart);
+  return { relative, fragment };
+}
+
+// A code span, a wikilink, an inline markdown link (target in <>, or without
+// spaces and with balanced parentheses, as CommonMark allows), or an HTML
+// src/href attribute.
 const LINK_RE =
-  /(`+)[^`]*?\1|(!?)\[\[([^\]|#\n]+?)(#[^\]|\n]*)?(\|[^\]\n]*)?\]\]|(!?)\[((?:[^\]\n\\]|\\.)*)\]\(\s*(<[^>\n]*>|(?:[^\s()<>]|\([^\s()<>]*\))+)((?:\s+(?:"[^"\n]*"|'[^'\n]*'))?)\s*\)/g;
+  /(`+)[^`]*?\1|(!?)\[\[([^\]|#\n]+?)(#[^\]|\n]*)?(\|[^\]\n]*)?\]\]|(!?)\[((?:[^\]\n\\]|\\.)*)\]\(\s*(<[^>\n]*>|(?:[^\s()<>]|\([^\s()<>]*\))+)((?:\s+(?:"[^"\n]*"|'[^'\n]*'))?)\s*\)|\b(src|href)=(["'])([^"'\n<>]*)\11/g;
+
+// `[label]: target "title"`, a reference definition on its own line.
+const REFERENCE_RE = /^(\s{0,3}\[[^\]\n]+\]:\s*)(<[^>\n]*>|\S+)(.*)$/;
 
 /**
  * Visit every link outside code and replace it with what `fn` returns
@@ -512,47 +607,74 @@ function forEachLink(body: string, fn: (link: Link) => string | undefined): stri
   const lines = body.split("\n");
   const fenced = fencedLines(lines);
   return lines
-    .map((line, i) =>
-      fenced[i]
-        ? line
-        : line.replace(
-            LINK_RE,
-            (raw, tick, wEmbed, wTarget, wHeading, wAlias, mEmbed, mText, mTarget, mTitle) => {
-              if (tick !== undefined) return raw;
-              if (wTarget !== undefined) {
-                return (
-                  fn({
-                    kind: "wiki",
-                    raw,
-                    embed: wEmbed === "!",
-                    target: wTarget.trim(),
-                    heading: wHeading,
-                    alias: wAlias,
-                  }) ?? raw
-                );
-              }
-              const href = (mTarget as string).replace(/^<|>$/g, "");
-              const hash = href.indexOf("#");
-              const pathPart = hash === -1 ? href : href.slice(0, hash);
-              const fragment = hash === -1 ? undefined : href.slice(hash + 1);
-              const relative =
-                pathPart === "" || /^[a-z][a-z0-9+.-]*:/i.test(pathPart) || pathPart.startsWith("/")
-                  ? undefined
-                  : decodeSafe(pathPart);
-              return (
-                fn({
-                  kind: "markdown",
-                  raw,
-                  embed: mEmbed === "!",
-                  text: mText as string,
-                  relative,
-                  fragment,
-                  title: mTitle as string,
-                }) ?? raw
-              );
-            },
-          ),
-    )
+    .map((line, i) => {
+      if (fenced[i]) return line;
+      const ref = REFERENCE_RE.exec(line);
+      if (ref) {
+        const [, lead, target, rest] = ref as unknown as [string, string, string, string];
+        const angled = target.startsWith("<");
+        return (
+          fn({
+            kind: "reference",
+            raw: line.trim(),
+            ...parseHref(target),
+            rebuild: (href) => `${lead}${angled ? `<${href}>` : href}${rest}`,
+          }) ?? line
+        );
+      }
+      return line.replace(
+        LINK_RE,
+        (
+          raw,
+          tick,
+          wEmbed,
+          wTarget,
+          wHeading,
+          wAlias,
+          mEmbed,
+          mText,
+          mTarget,
+          mTitle,
+          attr,
+          quote,
+          value,
+        ) => {
+          if (tick !== undefined) return raw;
+          if (wTarget !== undefined) {
+            return (
+              fn({
+                kind: "wiki",
+                raw,
+                embed: wEmbed === "!",
+                target: wTarget.trim(),
+                heading: wHeading,
+                alias: wAlias,
+              }) ?? raw
+            );
+          }
+          if (attr !== undefined) {
+            return (
+              fn({
+                kind: "html",
+                raw,
+                ...parseHref(value as string),
+                rebuild: (href) => `${attr}=${quote}${href}${quote}`,
+              }) ?? raw
+            );
+          }
+          return (
+            fn({
+              kind: "markdown",
+              raw,
+              embed: mEmbed === "!",
+              text: mText as string,
+              ...parseHref(mTarget as string),
+              title: mTitle as string,
+            }) ?? raw
+          );
+        },
+      );
+    })
     .join("\n");
 }
 

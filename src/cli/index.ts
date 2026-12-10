@@ -750,7 +750,18 @@ importCmd
   .option("--json", "JSON output")
   .action((source: string, opts: { folder: string; dryRun?: boolean; json?: boolean }) => {
     try {
-      const result = importMem(openVault(), source, { folder: opts.folder, dryRun: opts.dryRun });
+      // Progress for a large import, on a terminal only.
+      const tty = process.stderr.isTTY && !opts.json;
+      let shown = 0;
+      const result = importMem(openVault(), source, {
+        folder: opts.folder,
+        dryRun: opts.dryRun,
+        onProgress: (done, total) => {
+          if (!tty || total < 200 || (done - shown < 100 && done !== total)) return;
+          shown = done;
+          process.stderr.write(`\r  writing ${done}/${total} files…${done === total ? "\n" : ""}`);
+        },
+      });
       if (opts.json) return console.log(JSON.stringify(result, null, 2));
       const count = (items: { status: string }[], status: string) =>
         items.filter((i) => i.status === status).length;
@@ -769,6 +780,14 @@ importCmd
       if (result.collections.length > 0) {
         console.log(`  collections as tags: ${result.collections.map((t) => `#${t}`).join(" ")}`);
       }
+      if (result.renamed > 0) {
+        console.log(
+          `  renamed to keep names unique: ${result.renamed} (" (Mem)" or a number; Mem's title is kept as mem_title)`,
+        );
+      }
+      if (result.report) {
+        console.log(pc.yellow(`  Mem listed what it couldn't export in ${result.report}`));
+      }
       if (result.unresolvedLinks.length > 0) {
         console.log(
           pc.yellow(
@@ -783,6 +802,12 @@ importCmd
         );
         for (const l of result.skipped.slice(0, 10)) console.log(pc.dim(`    ${l}`));
       }
+      const more = result.unresolvedLinks.length > 10 || result.skipped.length > 10;
+      console.log(
+        pc.dim(
+          `${more ? "  --json lists everything. " : "  "}${result.dryRun ? "Run it again without --dry-run to import." : "Next: big-brain doctor checks the vault, and big-brain index builds semantic search."}`,
+        ),
+      );
     } catch (err) {
       fail(err);
     }

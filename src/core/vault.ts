@@ -11,6 +11,7 @@ import type { BrainConfig, Note, NoteLink, SearchOptions, SearchResult } from ".
 import { nameKey, openFence, safeFilename, todayISO, toLF, toPosix } from "./util.js";
 import {
   assertInside,
+  atomicCopyFile,
   atomicWriteFile,
   canonicalNotePath,
   errorCode,
@@ -652,10 +653,16 @@ export class Vault {
    * Best-effort: never throws, so a git problem can't break a save. Public so
    * write paths outside this class (e.g. task completion) can trigger it too.
    */
-  commit(message: string, touchedPaths: string[]): void {
+  commit(message: string, touchedPaths: string[], timeoutMs?: number): void {
     // A write through a symlink changes the file it points to; stage that too.
     const real = touchedPaths.map((p) => canonicalNotePath(this.dir, p));
-    autoCommit(this.dir, message, this.config.git, [...new Set([...touchedPaths, ...real])]);
+    autoCommit(
+      this.dir,
+      message,
+      this.config.git,
+      [...new Set([...touchedPaths, ...real])],
+      timeoutMs,
+    );
   }
 
   /**
@@ -664,38 +671,50 @@ export class Vault {
    * batch can run again. Each file gets a single note's checks (read-only,
    * scope, visible, inside the vault); one commit covers them all. On an
    * error, the files this batch added are removed and nothing is committed.
-   * Content can be a function, so a large batch reads each file only when
-   * it is written.
+   * `copyFrom` copies a file from disk without reading it into memory.
+   * `dryRun` runs every check and reports what would be added, writing nothing.
    */
   addFiles(
-    files: Array<{ path: string; content: string | Uint8Array | (() => string | Uint8Array) }>,
+    files: Array<
+      { path: string; content: string | Uint8Array } | { path: string; copyFrom: string }
+    >,
     message: string,
+    opts: { dryRun?: boolean; onProgress?: (done: number, total: number) => void } = {},
   ): { added: string[]; skipped: string[] } {
     const planned = files.map((file) => {
       const rel = this.vaultFolder(file.path);
       if (rel === "" || rel !== toPosix(file.path).replace(/^\.\//, "")) {
         throw new Error(`Not a plain vault-relative file path: ${file.path}`);
       }
-      if (rel.toLowerCase().endsWith(".md")) this.assertVisible(rel);
+      // Not only notes: an attachment in a dot-folder or the agents folder
+      // would be just as invisible.
+      this.assertVisible(rel);
       this.assertWritable(rel);
-      return { rel, abs: path.join(this.dir, rel), content: file.content };
+      return { ...file, rel, abs: path.join(this.dir, rel) };
     });
+    if (opts.dryRun) {
+      const skipped = planned.filter((f) => pathTaken(f.abs)).map((f) => f.rel);
+      const taken = new Set(skipped);
+      return { added: planned.map((f) => f.rel).filter((rel) => !taken.has(rel)), skipped };
+    }
     const added: Array<{ rel: string; abs: string; written: fs.Stats }> = [];
     const skipped: string[] = [];
+    let bytes = 0;
     try {
-      for (const file of planned) {
+      for (const [i, file] of planned.entries()) {
         const written = withNoteLock(this.dir, file.rel, () => {
           this.assertInsideVault(file.abs);
           this.assertWritable(file.rel);
           if (pathTaken(file.abs)) return undefined;
-          atomicWriteFile(
-            file.abs,
-            typeof file.content === "function" ? file.content() : file.content,
-          );
+          if ("copyFrom" in file) atomicCopyFile(file.abs, file.copyFrom);
+          else atomicWriteFile(file.abs, file.content);
           return fs.lstatSync(file.abs);
         });
-        if (written) added.push({ rel: file.rel, abs: file.abs, written });
-        else skipped.push(file.rel);
+        if (written) {
+          added.push({ rel: file.rel, abs: file.abs, written });
+          bytes += written.size;
+        } else skipped.push(file.rel);
+        opts.onProgress?.(i + 1, planned.length);
       }
       this.refresh();
       const hidden = added.filter(
@@ -725,11 +744,17 @@ export class Vault {
       this.refresh();
       throw err;
     }
-    if (added.length > 0)
+    if (added.length > 0) {
+      // git hashes every byte it stages: allow 10 s, plus a second per 50 MB
+      // and per 500 files.
+      const timeoutMs =
+        10_000 + Math.ceil(bytes / 50_000_000) * 1000 + Math.ceil(added.length / 500) * 1000;
       this.commit(
         message,
         added.map((f) => f.rel),
+        timeoutMs,
       );
+    }
     return { added: added.map((f) => f.rel), skipped };
   }
 

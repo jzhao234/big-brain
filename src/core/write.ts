@@ -185,3 +185,31 @@ export function atomicWriteFile(linkOrFile: string, content: string | Uint8Array
     }
   }
 }
+
+/**
+ * Copy a file into place atomically: copied beside the target under a
+ * temporary name, flushed, then renamed. The bytes stream from disk to disk,
+ * so a large attachment is never held in memory. Never replaces a symlink's
+ * target: the caller checks the target is free first.
+ */
+export function atomicCopyFile(dest: string, source: string): void {
+  const dir = path.dirname(dest);
+  const temp = path.join(dir, `.${randomUUID()}.tmp`);
+  fs.mkdirSync(dir, { recursive: true });
+  try {
+    fs.copyFileSync(source, temp, fs.constants.COPYFILE_EXCL);
+    const fd = fs.openSync(temp, "r+");
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temp, dest);
+  } finally {
+    try {
+      fs.unlinkSync(temp);
+    } catch {
+      // renamed into place, or never created
+    }
+  }
+}

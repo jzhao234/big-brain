@@ -100,7 +100,7 @@ describe("importMem: folder export", () => {
     const result = importMem(vault, src);
     expect(git(["rev-list", "--count", "HEAD"]).trim()).toBe(String(Number(before) + 1));
     expect(git(["log", "-1", "--format=%s"]).trim()).toBe(
-      "big-brain: import 9 notes from Mem into imports/mem",
+      "big-brain: import 6 notes from Mem into imports/mem",
     );
     expect(git(["status", "--porcelain"]).trim()).toBe("");
 
@@ -252,6 +252,104 @@ describe("importMem: folder export", () => {
   });
 });
 
+describe("importMem: names, links and large exports", () => {
+  it("keeps every file name usable: dots, reserved names, case clashes, long names", () => {
+    const vault = makeVault();
+    write("notes/dotfile.md", "# .zshrc\n\nalias ll='ls -l'\n");
+    write("notes/con.md", "# CON\n");
+    write("attachments/Chart.png", "upper");
+    write("attachments/chart.png", "lower");
+    const long = `${"x".repeat(240)}.png`;
+    write(`attachments/${long}`, "long");
+    write(
+      "notes/Uses.md",
+      `![a](../attachments/Chart.png) ![b](../attachments/chart.png) ![c](../attachments/${long})\n`,
+    );
+    // The dry run makes the same checks, and both runs plan the same names.
+    const dry = importMem(vault, src, { dryRun: true });
+    const result = importMem(vault, src);
+    expect(result.notes.map((n) => n.to)).toEqual(dry.notes.map((n) => n.to));
+    expect(result.notes.map((n) => n.to).sort()).toEqual([
+      "imports/mem/CON note.md",
+      "imports/mem/Uses.md",
+      "imports/mem/zshrc.md",
+    ]);
+    const files = result.attachments.map((a) => a.to);
+    expect(new Set(files.map((f) => f.toLowerCase())).size).toBe(3);
+    for (const f of files)
+      expect(Buffer.byteLength(path.posix.basename(f))).toBeLessThanOrEqual(240);
+    expect(read("imports/mem/Uses.md")).toContain("![b](attachments/chart%202.png)");
+    expect(fs.readFileSync(path.join(dir, "imports/mem/attachments/chart 2.png"), "utf8")).toBe(
+      "lower",
+    );
+  });
+
+  it("never guesses which of several same-named notes a link means", () => {
+    const vault = makeVault();
+    write("notes/standup-1.md", "# Weekly Standup\n\none\n");
+    write("notes/standup-2.md", "# Weekly Standup\n\ntwo\n");
+    write("notes/Index.md", "# Index\n\nSee [[Weekly Standup]].\n");
+    write("collections/Meetings.md", "# Meetings\n\n- [[Weekly Standup]]\n");
+    const result = importMem(vault, src);
+    expect(read("imports/mem/Index.md")).toContain("See [[Weekly Standup]].");
+    expect(result.unresolvedLinks).toEqual([
+      "collections/Meetings.md → [[Weekly Standup]] (several notes have this name)",
+      "notes/Index.md → [[Weekly Standup]] (several notes have this name)",
+    ]);
+    // Not tagged by a guess either.
+    expect(vault.get("imports/mem/Weekly Standup.md")!.tags).toEqual([]);
+  });
+
+  it("resolves links that differ in Unicode form, case, query or extension, and other link forms", () => {
+    const vault = makeVault();
+    write("notes/Cafe\u0301.md", "# Café\n");
+    write("notes/sub/Deep.md", "# Deep\n");
+    write("attachments/doc.pdf", "pdf");
+    write(
+      "notes/Links.md",
+      [
+        "# Links",
+        "",
+        "[nfc](Caf%C3%A9.md) [nocase](sub/deep) [query](Caf%C3%A9.md?x=1#Top) [[sub/Deep]]",
+        '<img src="../attachments/doc.pdf" alt="x">',
+        "",
+        "[1]: ../attachments/doc.pdf",
+        "",
+      ].join("\n"),
+    );
+    importMem(vault, src);
+    const out = read("imports/mem/Links.md");
+    expect(out).toContain("[[Café|nfc]] [[Deep|nocase]] [[Café#Top|query]] [[Deep|sub/Deep]]");
+    expect(out).toContain('<img src="attachments/doc.pdf" alt="x">');
+    expect(out).toContain("[1]: attachments/doc.pdf");
+  });
+
+  it("finds a note by its Mem id in an export.json link", () => {
+    const vault = makeVault();
+    const json = path.join(root, "export.json");
+    fs.writeFileSync(
+      json,
+      JSON.stringify([
+        { id: "a1", title: "Groceries", markdown: "- eggs\n" },
+        { id: "b2", markdown: "# Plan\n\nBuy what [[a1]] says.\n" },
+      ]),
+    );
+    importMem(vault, json);
+    expect(read("imports/mem/Plan.md")).toContain("Buy what [[Groceries|a1]] says.");
+  });
+
+  it("commits a large import in one commit", () => {
+    const vault = makeVault();
+    for (let i = 0; i < 260; i++) write(`notes/Note ${i}.md`, `# Note ${i}\n`);
+    const before = Number(git(["rev-list", "--count", "HEAD"]).trim());
+    const result = importMem(vault, src);
+    expect(result.notes).toHaveLength(260);
+    expect(Number(git(["rev-list", "--count", "HEAD"]).trim())).toBe(before + 1);
+    expect(git(["show", "--stat", "--format=", "HEAD"])).toContain("260 files changed");
+    expect(git(["status", "--porcelain"]).trim()).toBe("");
+  });
+});
+
 describe("importMem: inputs and refusals", () => {
   it("reads the older export.json", () => {
     const vault = makeVault();
@@ -294,6 +392,9 @@ describe("importMem: inputs and refusals", () => {
       /plain folder inside the vault/,
     );
     expect(() => importMem(vault, src, { folder: ".hidden" })).toThrow(/hidden from the vault/);
+    expect(() => importMem(vault, src, { folder: ".hidden", dryRun: true })).toThrow(
+      /hidden from the vault/,
+    );
     const readOnly = new Vault(dir, { readOnly: true });
     expect(() => importMem(readOnly, src)).toThrow(/read-only/);
     expect(fs.existsSync(path.join(dir, "imports"))).toBe(false);

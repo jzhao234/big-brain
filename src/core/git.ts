@@ -12,11 +12,13 @@ function git(
   args: string[],
   timeout = LOCAL_GIT_TIMEOUT_MS,
   env: Record<string, string> = {},
+  input?: string,
 ): string {
   return execFileSync("git", args, {
     cwd: vaultDir,
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    input,
     timeout,
     // History can be long: a note's full log or a large diff must not hit
     // the default 1 MB output cap.
@@ -84,9 +86,27 @@ export function isGitRepo(vaultDir: string): boolean {
   }
 }
 
+/**
+ * Paths per git command line. A batch (an import) can name thousands of
+ * files; one command line holding them all can pass the system's argument
+ * limit, so long lists go in chunks, or on stdin where git accepts them.
+ */
+const PATHS_PER_COMMAND = 200;
+
+function chunks<T>(items: T[]): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += PATHS_PER_COMMAND) {
+    out.push(items.slice(i, i + PATHS_PER_COMMAND));
+  }
+  return out;
+}
+
 export function hasChanges(vaultDir: string, paths: string[]): boolean {
   try {
-    return git(vaultDir, ["status", "--porcelain", "--", ...literalPathspecs(paths)]).trim() !== "";
+    return chunks(paths).some(
+      (part) =>
+        git(vaultDir, ["status", "--porcelain", "--", ...literalPathspecs(part)]).trim() !== "",
+    );
   } catch {
     return false;
   }
@@ -103,9 +123,11 @@ function literalPathspecs(paths: string[]): string[] {
  */
 function stageablePaths(vaultDir: string, paths: string[]): string[] {
   const tracked = new Set(
-    git(vaultDir, ["ls-files", "-z", "--", ...literalPathspecs(paths)])
-      .split("\0")
-      .filter(Boolean),
+    chunks(paths).flatMap((part) =>
+      git(vaultDir, ["ls-files", "-z", "--", ...literalPathspecs(part)])
+        .split("\0")
+        .filter(Boolean),
+    ),
   );
   return paths.filter((p) => tracked.has(p) || fs.existsSync(path.join(vaultDir, p)));
 }
@@ -127,6 +149,8 @@ export function autoCommit(
   message: string,
   cfg: GitConfig,
   touchedPaths: string[] = [],
+  /** For a large batch: how long `add` and `commit` may take (default 10 s). */
+  timeoutMs = LOCAL_GIT_TIMEOUT_MS,
 ): void {
   if (!cfg.autoCommit) return;
   const paths = [...new Set(touchedPaths.filter((p) => p.trim() !== ""))];
@@ -142,19 +166,26 @@ export function autoCommit(
 
     const pathspecs = literalPathspecs(stageablePaths(vaultDir, paths));
     if (pathspecs.length === 0) return;
+    // A long list goes to git on stdin (NUL-separated, magic prefixes kept).
+    const viaStdin = pathspecs.length > PATHS_PER_COMMAND;
+    const pathArgs = viaStdin
+      ? ["--pathspec-from-file=-", "--pathspec-file-nul"]
+      : ["--", ...pathspecs];
+    const input = viaStdin ? pathspecs.join("\0") : undefined;
     // Retried one step at a time: once `add` has staged an archive move, the
     // source path is gone from both index and worktree, so re-running `add`
     // after a locked commit would fail on an unmatched pathspec.
-    retryWhileLocked(() => git(vaultDir, ["add", "-A", "--", ...pathspecs]));
+    retryWhileLocked(() => git(vaultDir, ["add", "-A", ...pathArgs], timeoutMs, {}, input));
     const agent = committer.getStore();
     const env: Record<string, string> =
       agent && !process.env.GIT_COMMITTER_NAME ? { GIT_COMMITTER_NAME: agent } : {};
     retryWhileLocked(() =>
       git(
         vaultDir,
-        [...identity, "commit", "-q", "-m", message, "--only", "--", ...pathspecs],
-        LOCAL_GIT_TIMEOUT_MS,
+        [...identity, "commit", "-q", "-m", message, "--only", ...pathArgs],
+        timeoutMs,
         env,
+        input,
       ),
     );
 
