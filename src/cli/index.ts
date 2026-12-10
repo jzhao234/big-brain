@@ -42,6 +42,7 @@ import {
   installGitHooks,
 } from "../core/git-hooks.js";
 import { DEFAULT_HISTORY, noteDiff, noteHistory, versionLine } from "../core/history.js";
+import { importMem, MEM_DEFAULT_FOLDER } from "../core/import-mem.js";
 import { renderOverview, vaultOverview } from "../core/overview.js";
 import { createProject, listProjects, setProjectStatus } from "../core/projects.js";
 import { relatedNotes } from "../core/related.js";
@@ -733,6 +734,54 @@ program
     try {
       for (const { tag, count } of openVault().tags()) {
         console.log(`${pc.bold(`#${tag}`)} ${pc.dim(String(count))}`);
+      }
+    } catch (err) {
+      fail(err);
+    }
+  });
+
+const importCmd = program.command("import").description("bring notes in from other apps");
+
+importCmd
+  .command("mem <export>")
+  .description("import a Mem (mem.ai) export: the unzipped folder, or its older export.json")
+  .option("--folder <folder>", "vault folder for the notes", MEM_DEFAULT_FOLDER)
+  .option("--dry-run", "show what would be imported without writing anything")
+  .option("--json", "JSON output")
+  .action((source: string, opts: { folder: string; dryRun?: boolean; json?: boolean }) => {
+    try {
+      const result = importMem(openVault(), source, { folder: opts.folder, dryRun: opts.dryRun });
+      if (opts.json) return console.log(JSON.stringify(result, null, 2));
+      const count = (items: { status: string }[], status: string) =>
+        items.filter((i) => i.status === status).length;
+      const verb = result.dryRun ? "to add" : "added";
+      console.log(
+        pc.bold(
+          `Mem import into ${result.folder}${result.dryRun ? " (dry run, nothing written)" : ""}`,
+        ),
+      );
+      console.log(
+        `  notes: ${count(result.notes, "add")} ${verb}, ${count(result.notes, "exists")} already there`,
+      );
+      console.log(
+        `  attachments: ${count(result.attachments, "add")} ${verb}, ${count(result.attachments, "exists")} already there`,
+      );
+      if (result.collections.length > 0) {
+        console.log(`  collections as tags: ${result.collections.map((t) => `#${t}`).join(" ")}`);
+      }
+      if (result.unresolvedLinks.length > 0) {
+        console.log(
+          pc.yellow(
+            `  links kept as written (target not in the export): ${result.unresolvedLinks.length}`,
+          ),
+        );
+        for (const l of result.unresolvedLinks.slice(0, 10)) console.log(pc.dim(`    ${l}`));
+      }
+      if (result.skipped.length > 0) {
+        console.log(
+          pc.yellow(`  not imported or imported with a caveat: ${result.skipped.length}`),
+        );
+        for (const l of result.skipped.slice(0, 10)) console.log(pc.dim(`    ${l}`));
       }
     } catch (err) {
       fail(err);

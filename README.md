@@ -318,6 +318,15 @@ An empty brain is useless; the fastest way to a useful one is extracting what yo
 
 **4. Repeat occasionally.** Models keep accumulating context about you; re-running the interview every few months and triaging the diff keeps the vault ahead of any one provider's memory.
 
+**Leaving Mem?** Mem (mem.ai) becomes read-only on 2026-12-18 and shuts down on 2027-01-15. Export from Mem (Settings → Exports → My Computer), unzip it, and bring it in:
+
+```bash
+big-brain import mem ~/Downloads/mem-export --dry-run   # see what would happen
+big-brain import mem ~/Downloads/mem-export             # notes land in imports/mem, one commit
+```
+
+Each note becomes one file named by its title, with its frontmatter kept and `imported_from: mem` added. Links between notes become `[[wikilinks]]`, links to attachments point at the copied files, and each collection becomes a tag on its notes. Mem doesn't document its file format, so anything the importer doesn't recognize stays as written, and it lists links it couldn't resolve. It never replaces a file: running it again adds only what is missing. The older single-file `export.json` works too.
+
 Two more seeding paths worth knowing: if you already keep an **Obsidian vault**, big-brain can adopt it in place (add a `brain.config.json`, map your folder names via the `folders` config; see [docs/vault-spec.md](docs/vault-spec.md)); and a **work session with a vault-connected agent seeds as a side effect**: the agent instructions tell it to create projects and capture facts as you work, so the brain fills in from real activity even if you skip the interview.
 
 ## The vault
@@ -394,6 +403,7 @@ big-brain edit <note> --old T --new T   replace one exact passage (--all for eve
 big-brain agents status|install|save|render   agent setup from the vault (see Agent profiles)
 big-brain ui                    browse the vault: graph, folders, link matrix (read-only)
 big-brain unlogged              your commits here that the vault hasn't recorded (a Stop hook)
+big-brain import mem <export>   bring in a Mem export [--folder F] [--dry-run]
 big-brain install-skills        add Claude Code skills  big-brain mcp   run the MCP server
 ```
 

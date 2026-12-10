@@ -30,6 +30,16 @@ export interface VaultOptions {
   scope?: string;
 }
 
+/** Whether anything, a dangling symlink included, is at this path. */
+function pathTaken(abs: string): boolean {
+  try {
+    fs.lstatSync(abs);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface CreateNoteInput {
   title: string;
   /** Note type; also decides the default folder. */
@@ -646,6 +656,81 @@ export class Vault {
     // A write through a symlink changes the file it points to; stage that too.
     const real = touchedPaths.map((p) => canonicalNotePath(this.dir, p));
     autoCommit(this.dir, message, this.config.git, [...new Set([...touchedPaths, ...real])]);
+  }
+
+  /**
+   * Add new files in one batch, such as the notes and attachments of an
+   * import. A path that already exists is skipped, never replaced, so the
+   * batch can run again. Each file gets a single note's checks (read-only,
+   * scope, visible, inside the vault); one commit covers them all. On an
+   * error, the files this batch added are removed and nothing is committed.
+   * Content can be a function, so a large batch reads each file only when
+   * it is written.
+   */
+  addFiles(
+    files: Array<{ path: string; content: string | Uint8Array | (() => string | Uint8Array) }>,
+    message: string,
+  ): { added: string[]; skipped: string[] } {
+    const planned = files.map((file) => {
+      const rel = this.vaultFolder(file.path);
+      if (rel === "" || rel !== toPosix(file.path).replace(/^\.\//, "")) {
+        throw new Error(`Not a plain vault-relative file path: ${file.path}`);
+      }
+      if (rel.toLowerCase().endsWith(".md")) this.assertVisible(rel);
+      this.assertWritable(rel);
+      return { rel, abs: path.join(this.dir, rel), content: file.content };
+    });
+    const added: Array<{ rel: string; abs: string; written: fs.Stats }> = [];
+    const skipped: string[] = [];
+    try {
+      for (const file of planned) {
+        const written = withNoteLock(this.dir, file.rel, () => {
+          this.assertInsideVault(file.abs);
+          this.assertWritable(file.rel);
+          if (pathTaken(file.abs)) return undefined;
+          atomicWriteFile(
+            file.abs,
+            typeof file.content === "function" ? file.content() : file.content,
+          );
+          return fs.lstatSync(file.abs);
+        });
+        if (written) added.push({ rel: file.rel, abs: file.abs, written });
+        else skipped.push(file.rel);
+      }
+      this.refresh();
+      const hidden = added.filter(
+        (f) => f.rel.toLowerCase().endsWith(".md") && !this.notesByPath.has(f.rel),
+      );
+      if (hidden.length > 0) {
+        throw new Error(
+          `${hidden[0]!.rel} is ignored by the vault (brain.config.json ignore); choose another folder`,
+        );
+      }
+    } catch (err) {
+      // Undo only what this batch wrote and nobody has replaced since.
+      for (const file of added) {
+        try {
+          const now = fs.lstatSync(file.abs);
+          if (
+            now.ino === file.written.ino &&
+            now.size === file.written.size &&
+            now.mtimeMs === file.written.mtimeMs
+          ) {
+            fs.rmSync(file.abs);
+          }
+        } catch {
+          // already gone
+        }
+      }
+      this.refresh();
+      throw err;
+    }
+    if (added.length > 0)
+      this.commit(
+        message,
+        added.map((f) => f.rel),
+      );
+    return { added: added.map((f) => f.rel), skipped };
   }
 
   /** Read a template file's content, if it exists. */
