@@ -1,4 +1,5 @@
 import { noteRepos, sameRepo, summaryHeading } from "./context.js";
+import { ADDON_INSTALL, embeddingsAddOnInstalled } from "./embeddings.js";
 import { isGitRepo, lineChangeTimes, repoPrefix, uncommittedFiles } from "./git.js";
 import { projectStatus } from "./projects.js";
 import type { DoctorFinding, Heading, Note } from "./types.js";
@@ -112,6 +113,16 @@ export function runDoctor(vault: Vault): DoctorFinding[] {
         path: note.path,
       });
     }
+  }
+
+  // Semantic search is on but can't run: say so once here, since search
+  // itself falls back quietly.
+  if (vault.config.embeddings.enabled && !embeddingsAddOnInstalled()) {
+    findings.push({
+      severity: "info",
+      rule: "semantic-search-off",
+      message: `Search uses full-text matching only: semantic search needs @huggingface/transformers, which isn't installed (${ADDON_INSTALL}). Set embeddings.enabled to false to stop this note.`,
+    });
   }
 
   // Uncommitted notes in an auto-commit vault: a commit that failed (e.g. a

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { BrainConfig } from "./types.js";
+import type { BrainConfig, EmbeddingsConfig } from "./types.js";
 
 export const CONFIG_FILENAME = "brain.config.json";
 
@@ -21,7 +21,7 @@ export const DEFAULT_CONFIG: BrainConfig = {
   ignore: [],
   staleProjectDays: 21,
   git: { autoCommit: false, autoPush: false },
-  embeddings: { enabled: false, model: "Xenova/all-MiniLM-L6-v2" },
+  embeddings: { enabled: true, model: "Xenova/all-MiniLM-L6-v2" },
   context: { maxChars: 4000, paths: [] },
   scopes: {},
 };
@@ -31,7 +31,13 @@ export const SCOPE_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 export function loadConfig(vaultDir: string): BrainConfig {
   const file = path.join(vaultDir, CONFIG_FILENAME);
-  if (!fs.existsSync(file)) return { ...DEFAULT_CONFIG, folders: { ...DEFAULT_CONFIG.folders } };
+  if (!fs.existsSync(file)) {
+    return {
+      ...DEFAULT_CONFIG,
+      folders: { ...DEFAULT_CONFIG.folders },
+      embeddings: semanticSwitch({ ...DEFAULT_CONFIG.embeddings }),
+    };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -50,7 +56,7 @@ export function loadConfig(vaultDir: string): BrainConfig {
     folders,
     ignore: raw.ignore ?? [],
     git: { ...DEFAULT_CONFIG.git, ...(raw.git ?? {}) },
-    embeddings: { ...DEFAULT_CONFIG.embeddings, ...(raw.embeddings ?? {}) },
+    embeddings: semanticSwitch({ ...DEFAULT_CONFIG.embeddings, ...(raw.embeddings ?? {}) }),
     context: { ...DEFAULT_CONFIG.context, ...(raw.context ?? {}) },
     scopes: Object.fromEntries(
       Object.entries(raw.scopes ?? {}).map(([name, scope]) => [
@@ -67,6 +73,16 @@ export function loadConfig(vaultDir: string): BrainConfig {
       ]),
     ),
   };
+}
+
+/**
+ * `BIG_BRAIN_SEMANTIC=off` (or 0, false, no) turns semantic search off for
+ * this process, whatever the vault says: for a quick run, CI, or tests that
+ * must not load the add-on's model.
+ */
+function semanticSwitch(embeddings: EmbeddingsConfig): EmbeddingsConfig {
+  const off = /^(off|0|false|no)$/i.test(process.env.BIG_BRAIN_SEMANTIC?.trim() ?? "");
+  return off ? { ...embeddings, enabled: false } : embeddings;
 }
 
 /**

@@ -26,7 +26,14 @@ import {
 import { hookOutput, sessionContext } from "../core/context.js";
 import { getDailyNote, logToDaily } from "../core/daily.js";
 import { runDoctor } from "../core/doctor.js";
-import { createEmbeddingProvider, hybridSearch, SemanticIndex } from "../core/embeddings.js";
+import {
+  ADDON_MISSING,
+  buildNotice,
+  createEmbeddingProvider,
+  embeddingsAddOnInstalled,
+  hybridSearch,
+  SemanticIndex,
+} from "../core/embeddings.js";
 import { parseFrontmatterAssignments } from "../core/frontmatter.js";
 import {
   type GitHooksReport,
@@ -179,11 +186,13 @@ program
 
 program
   .command("search <query...>")
-  .description("full-text search")
+  .description("search notes: full-text, plus semantic matches where its add-on is installed")
   .option("-t, --type <type>", "note type filter")
   .option("--tag <tag>", "tag filter")
   .option("-f, --folder <folder>", "folder prefix filter")
   .option("-s, --status <status>", "frontmatter status filter")
+  .option("--since <date>", "only notes changed on or after this date (YYYY-MM-DD)")
+  .option("--until <date>", "only notes changed on or before this date (YYYY-MM-DD)")
   .option("-n, --limit <n>", "max results", "20")
   .option("--lexical", "full-text only (skip semantic fusion even if enabled)")
   .option("--json", "JSON output")
@@ -195,6 +204,8 @@ program
         tag: opts.tag as string | undefined,
         folder: opts.folder as string | undefined,
         status: opts.status as string | undefined,
+        since: opts.since as string | undefined,
+        until: opts.until as string | undefined,
         limit: parseLimit(String(opts.limit)),
       };
       const query = words.join(" ");
@@ -253,14 +264,19 @@ program
           ),
         );
       }
+      const installed = embeddingsAddOnInstalled();
       if (opts.status) {
         const index = new SemanticIndex(vault.dir, vault.config.embeddings.model);
         const s = index.status();
         const stale = index.stale(vault.notes(true)).length;
-        return console.log(
+        console.log(
           `model ${s.model} · ${s.notes} notes · ${s.chunks} chunks · ${(s.sizeBytes / 1024).toFixed(0)}KB · ${stale} stale`,
         );
+        if (!installed) console.log(pc.yellow(ADDON_MISSING));
+        return;
       }
+      // Not an error: search works without it, so say what to install.
+      if (!installed) return console.log(pc.yellow(ADDON_MISSING));
       const provider = await createEmbeddingProvider(vault.config.embeddings);
       if (opts.rebuild) {
         const { INDEX_DIR, INDEX_FILE } = await import("../core/embeddings.js");
@@ -272,7 +288,7 @@ program
         rmSync(file, { force: true });
       }
       const index = new SemanticIndex(vault.dir, provider.id);
-      const embedded = await index.ensure(vault.notes(true), provider);
+      const embedded = await index.ensure(vault.notes(true), provider, buildNotice);
       const s = index.status();
       console.log(
         pc.green(

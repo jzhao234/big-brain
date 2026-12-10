@@ -112,6 +112,10 @@ export interface SearchOptions {
   status?: string;
   /** Include archived notes (default false). */
   includeArchived?: boolean;
+  /** Only notes changed on or after this local date (YYYY-MM-DD), by file time. */
+  since?: string;
+  /** Only notes changed on or before this local date (YYYY-MM-DD), by file time. */
+  until?: string;
   limit?: number;
 }
 
@@ -138,7 +142,7 @@ export interface BrainConfig {
   staleProjectDays: number;
   /** Auto-commit (and optionally push) after every write, so saves never sit uncommitted. */
   git: GitConfig;
-  /** Optional local semantic-embedding layer for hybrid search (off by default). */
+  /** Local semantic-embedding layer for hybrid search (on by default; needs its add-on). */
   embeddings: EmbeddingsConfig;
   /** What `big-brain context` shows an agent at session start. */
   context: ContextConfig;
@@ -173,7 +177,7 @@ export interface ContextPathRule {
 }
 
 export interface EmbeddingsConfig {
-  /** Enable local embeddings + hybrid (lexical ⊕ semantic) search. Default false. */
+  /** Local embeddings + hybrid (lexical ⊕ semantic) search. Default true; without the add-on, search is full-text only. */
   enabled: boolean;
   /** transformers.js model id; must be usable for feature-extraction. */
   model: string;

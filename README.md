@@ -29,7 +29,7 @@ big-brain init ~/brain
 claude mcp add --scope user big-brain -- big-brain-mcp --vault ~/brain
 ```
 
-**Already use Obsidian?** big-brain reads an existing vault as is: no config file, no migration, and nothing is written until you ask for a change (`setup` writes nothing into it either). Add a `brain.config.json` later to map your folder names, one entry per folder (for example, `"folders": {"projects": "Projects", "inbox": "Inbox"}`), so projects and captures land where you keep them. See [docs/vault-spec.md](docs/vault-spec.md).
+**Already use Obsidian?** big-brain reads an existing vault as is: no config file, no migration, and none of your notes change until you ask (`setup` writes nothing into it either). Once semantic search's add-on is installed, searching keeps its index in a `.bigbrain/` cache folder that ignores itself in git. Add a `brain.config.json` later to map your folder names, one entry per folder (for example, `"folders": {"projects": "Projects", "inbox": "Inbox"}`), so projects and captures land where you keep them. See [docs/vault-spec.md](docs/vault-spec.md).
 
 ## What you get
 
@@ -39,7 +39,7 @@ claude mcp add --scope user big-brain -- big-brain-mcp --vault ~/brain
 - **Skills for Claude Code, Codex, and Antigravity** (`/brain`, `/capture`, `/weekly`), installed with one command.
 - **Projects as the unit of work.** Each project is one file with a goal, checkbox tasks, and a running log.
 - **Deterministic retrieval first:** fuzzy full-text search with title boosting, `[[wikilink]]` backlinks, tags, and frontmatter filters. No API keys, and it works offline.
-- **Optional local semantic search.** Turn on `embeddings.enabled` and a small on-device model (via `@huggingface/transformers`) adds meaning-based matches, fused with full-text search by Reciprocal Rank Fusion. Paraphrases match, exact terms still count, and nothing leaves your machine. It also powers `related_notes`. See [docs/vault-spec.md](docs/vault-spec.md#search--embeddings-hybrid-retrieval).
+- **Local semantic search, on by default.** Install its add-on (`@huggingface/transformers`) and a small on-device model adds meaning-based matches, fused with full-text search by Reciprocal Rank Fusion; without the add-on, search is full-text and nothing fails. Paraphrases match, exact terms still count, and nothing leaves your machine. It also powers `related_notes`. See [docs/vault-spec.md](docs/vault-spec.md#search--embeddings-hybrid-retrieval).
 - **Optional git auto-commit and push.** Turn on `git.autoCommit` and every note write from any tool commits only the files it touched; add `git.autoPush` to push in the background so your other machines stay in sync. A git failure never blocks a save: if the commit fails the note is still saved, and if the push fails the commit stays local until the next push. Each commit names the assistant that made it as git's committer (you stay the author), and `note_history`, `diff_note` and `revert_note` let any assistant see who changed a note, what changed, and put it back.
 - **Limits for web clients.** Serve a connection read-only, limit it to named folders (`/mcp/personal` sees only what its scope includes), or lock a single note with `locked: true`. See [docs/mcp-setup.md](docs/mcp-setup.md#read-only-and-scoped-connections).
 - **Edits that don't damage notes.** Writes are atomic and locked per note, keep each note's line endings, never land inside code blocks or frontmatter, refuse to rewrite frontmatter they can't parse, and refuse to write anywhere that resolves outside the vault (such as through a symlink). [docs/vault-spec.md](docs/vault-spec.md#known-limits) lists the edge cases these don't cover.
@@ -54,10 +54,11 @@ npm install -g @jzhao234/big-brain
 
 That puts three commands on your PATH: `big-brain` (the CLI), `big-brain-mcp` (the MCP server over stdio), and `big-brain-mcp-http` (the remote preview below). To try it without installing, `npx @jzhao234/big-brain status --vault ~/brain` works too.
 
-The base install leaves out semantic search and its native dependencies. To enable local embeddings, install the add-on into the same place, then set `embeddings.enabled` to `true` in `brain.config.json`:
+The base install leaves out semantic search's add-on and its native dependencies (several hundred MB). Semantic search is on by default and starts working once the add-on is installed in the same place; until then search uses full-text matching, and `big-brain doctor` says so:
 
 ```bash
 npm install -g @jzhao234/big-brain @huggingface/transformers@^3.8.1
+big-brain index --vault ~/brain   # optional: build the index now rather than on the first search
 ```
 
 To work on big-brain itself, install from source instead: `git clone https://github.com/jzhao234/big-brain.git && cd big-brain && npm install && npm run build && npm link`. See [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -355,7 +356,7 @@ It works on a phone too, with a tab for each pane. It listens on loopback only. 
 | Tool | What it does |
 | --- | --- |
 | `brain_overview` | Orient: active projects, due/overdue tasks, inbox, recent notes |
-| `search_notes` | Full-text search with type/tag/folder/status filters |
+| `search_notes` | Full-text and semantic search with type/tag/folder/status filters, and `since`/`until` for when a note last changed |
 | `read_note` / `list_notes` | Read by path, title, or alias; browse by folder/type/tag |
 | `create_note` / `append_note` / `edit_note` / `replace_note_body` | Write notes (append is the safe default; `edit_note` changes one exact passage, in a note of any size) |
 | `update_frontmatter` / `archive_note` | Metadata changes; non-destructive delete |
@@ -402,7 +403,7 @@ big-brain install-skills        add Claude Code skills  big-brain mcp   run the 
 
 1. **Files over databases.** Markdown you can read in 30 years beats any app.
 2. **The human owns the vault; agents are guests.** Agents append and capture freely, but rewriting and archiving are deliberate acts.
-3. **Deterministic beats clever.** Search + links + tags retrieves reliably and works offline; the semantic layer is opt-in, fully local, and *fused with* exact search, never a replacement for it.
+3. **Deterministic beats clever.** Search + links + tags retrieves reliably and works offline; the semantic layer is fully local, falls back to full-text when it can't run, and is *fused with* exact search, never a replacement for it.
 4. **Model-agnostic by construction.** Everything goes through MCP or the filesystem; nothing assumes a particular AI vendor.
 
 ## Contributing and support

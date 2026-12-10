@@ -3,18 +3,26 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_CONFIG, loadConfig } from "../src/core/config.js";
 import { runDoctor } from "../src/core/doctor.js";
 import {
   chunkNote,
+  createEmbeddingProvider,
   type EmbeddingProvider,
+  EmbeddingsAddOnMissing,
+  embeddingsAddOnInstalled,
   hybridSearch,
   rrfFuse,
   SemanticIndex,
 } from "../src/core/embeddings.js";
 import { relatedNotes } from "../src/core/related.js";
 import { initVault } from "../src/core/scaffold.js";
+import { localDay } from "../src/core/search.js";
 import { Vault } from "../src/core/vault.js";
+import { buildServer } from "../src/mcp/server.js";
 
 /**
  * Deterministic fake embedder: hashed character-trigram bag, unit-normalized.
@@ -45,19 +53,26 @@ let dir: string;
 let vault: Vault;
 
 function enableEmbeddings(): void {
+  // Only here: tests that turn semantic search on bring a fake model.
+  delete process.env.BIG_BRAIN_SEMANTIC;
   const cfg = JSON.parse(fs.readFileSync(path.join(dir, "brain.config.json"), "utf8"));
   cfg.embeddings = { enabled: true, model: "fake-trigram-v1" };
   fs.writeFileSync(path.join(dir, "brain.config.json"), JSON.stringify(cfg));
   vault = new Vault(dir); // reload config
 }
 
+let semanticSwitch: string | undefined;
+
 beforeEach(() => {
+  semanticSwitch = process.env.BIG_BRAIN_SEMANTIC;
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-hybrid-"));
   initVault(dir, { name: "Hybrid Test" });
   vault = new Vault(dir);
 });
 
 afterEach(() => {
+  if (semanticSwitch === undefined) delete process.env.BIG_BRAIN_SEMANTIC;
+  else process.env.BIG_BRAIN_SEMANTIC = semanticSwitch;
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -389,6 +404,10 @@ describe("hybridSearch", () => {
   });
 
   it("is exactly lexical when embeddings are disabled", async () => {
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, "brain.config.json"), "utf8"));
+    cfg.embeddings = { enabled: false };
+    fs.writeFileSync(path.join(dir, "brain.config.json"), JSON.stringify(cfg));
+    vault = new Vault(dir);
     vault.createNote({ title: "Solo", body: "quantum flux capacitor" });
     const hybrid = await hybridSearch(vault, "quantum", {});
     const lexical = vault.search("quantum", {});
@@ -415,6 +434,190 @@ describe("hybridSearch", () => {
   });
 });
 
+describe("semantic search on by default", () => {
+  it("is on in the defaults and in new vaults, and BIG_BRAIN_SEMANTIC=off turns it off", () => {
+    delete process.env.BIG_BRAIN_SEMANTIC;
+    expect(DEFAULT_CONFIG.embeddings.enabled).toBe(true);
+    expect(loadConfig(dir).embeddings.enabled).toBe(true);
+    for (const off of ["off", "OFF", "0", "false", "no"]) {
+      process.env.BIG_BRAIN_SEMANTIC = off;
+      expect(loadConfig(dir).embeddings.enabled).toBe(false);
+    }
+    // Also in a vault with no config file at all.
+    fs.rmSync(path.join(dir, "brain.config.json"));
+    expect(loadConfig(dir).embeddings.enabled).toBe(false);
+    delete process.env.BIG_BRAIN_SEMANTIC;
+    expect(loadConfig(dir).embeddings.enabled).toBe(true);
+  });
+
+  it.skipIf(embeddingsAddOnInstalled())(
+    "uses full-text search quietly when the add-on isn't installed",
+    async () => {
+      delete process.env.BIG_BRAIN_SEMANTIC;
+      vault = new Vault(dir);
+      vault.createNote({ title: "Solo", body: "quantum flux capacitor" });
+      vault.createNote({ title: "Duo", body: "quantum entanglement, see [[Solo]]" });
+      await expect(createEmbeddingProvider(vault.config.embeddings)).rejects.toBeInstanceOf(
+        EmbeddingsAddOnMissing,
+      );
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const results = await hybridSearch(vault, "quantum", {});
+        expect(results.map((r) => r.path)).toEqual(vault.search("quantum", {}).map((r) => r.path));
+        const related = await relatedNotes(vault, "Solo");
+        expect(related.map((r) => r.title)).toContain("Duo");
+        expect(error).not.toHaveBeenCalled();
+      } finally {
+        error.mockRestore();
+      }
+      const notes = runDoctor(vault).filter((f) => f.rule === "semantic-search-off");
+      expect(notes).toHaveLength(1);
+      expect(notes[0]!.severity).toBe("info");
+      process.env.BIG_BRAIN_SEMANTIC = "off";
+      expect(runDoctor(new Vault(dir)).some((f) => f.rule === "semantic-search-off")).toBe(false);
+    },
+  );
+
+  it("never writes its .gitignore outside the vault through a linked cache folder", async () => {
+    enableEmbeddings();
+    vault = new Vault(dir);
+    vault.createNote({ title: "Solo", body: "quantum" });
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "bb-outside-cache-"));
+    try {
+      // The index file links back into the vault, so its own check passes.
+      fs.writeFileSync(path.join(dir, "notes", "inside.json"), "{}");
+      fs.symlinkSync(path.join(dir, "notes", "inside.json"), path.join(outside, "embeddings.json"));
+      fs.rmSync(path.join(dir, ".bigbrain"), { recursive: true, force: true });
+      fs.symlinkSync(outside, path.join(dir, ".bigbrain"));
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      await hybridSearch(vault, "quantum", {}, { provider: fakeProvider });
+      expect(fs.existsSync(path.join(outside, ".gitignore"))).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("says once when it builds the index for many notes", async () => {
+    enableEmbeddings();
+    vault = new Vault(dir);
+    for (let i = 0; i < 25; i++) vault.createNote({ title: `Note ${i}`, body: `quantum ${i}` });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await hybridSearch(vault, "quantum", {}, { provider: fakeProvider });
+      vault.createNote({ title: "One more", body: "quantum" });
+      await hybridSearch(vault, "quantum", {}, { provider: fakeProvider });
+      const notices = error.mock.calls
+        .flat()
+        .filter((m) => String(m).includes("building the semantic index"));
+      expect(notices).toHaveLength(1);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("warns once when related notes can't use a broken add-on", async () => {
+    enableEmbeddings();
+    vault = new Vault(dir);
+    vault.createNote({ title: "Solo", body: "quantum" });
+    const broken: EmbeddingProvider = {
+      id: "broken-related",
+      async embed() {
+        throw new Error("native binding missing");
+      },
+    };
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await relatedNotes(vault, "Solo", { provider: broken });
+      expect(error.mock.calls.flat().join("\n")).toContain("native binding missing");
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("keeps its cache out of git with its own .gitignore", async () => {
+    enableEmbeddings();
+    vault = new Vault(dir);
+    vault.createNote({ title: "Solo", body: "quantum" });
+    await new SemanticIndex(dir, fakeProvider.id).ensure(vault.notes(true), fakeProvider);
+    expect(fs.readFileSync(path.join(dir, ".bigbrain", ".gitignore"), "utf8")).toContain("*");
+  });
+});
+
+describe("search by when a note changed", () => {
+  function aged(title: string, date: string): void {
+    const note = vault.createNote({ title, body: "quarterly planning notes" });
+    const [y, m, d] = date.split("-").map(Number);
+    const when = new Date(y!, m! - 1, d!, 12);
+    fs.utimesSync(note.absPath, when, when);
+  }
+
+  it("filters full-text and fused results by since and until, whole local days", async () => {
+    aged("Old", "2026-11-01");
+    aged("Mid", "2026-11-15");
+    aged("New", "2026-12-01");
+    vault.refresh();
+    const titles = (rs: { title: string }[]) => rs.map((r) => r.title).sort();
+    expect(titles(vault.search("quarterly", { since: "2026-11-15" }))).toEqual(["Mid", "New"]);
+    expect(titles(vault.search("quarterly", { until: "2026-11-15" }))).toEqual(["Mid", "Old"]);
+    expect(titles(vault.search("quarterly", { since: "2026-11-02", until: "2026-11-30" }))).toEqual(
+      ["Mid"],
+    );
+    enableEmbeddings();
+    vault = new Vault(dir);
+    const fused = await hybridSearch(
+      vault,
+      "quarterly",
+      // until too: the vault's template notes were all written today
+      { since: "2026-11-15", until: "2026-12-01" },
+      { provider: fakeProvider },
+    );
+    expect(titles(fused)).toEqual(["Mid", "New"]);
+    expect(() => vault.search("quarterly", { since: "2026-02-30" })).toThrow(/Not a date/);
+    expect(titles(vault.search("quarterly", { since: "0001-01-01", until: "0099-12-31" }))).toEqual(
+      [],
+    );
+  });
+
+  it("ends a day at the next midnight even when the clocks change at midnight", () => {
+    const tz = process.env.TZ;
+    // Sao Paulo's clocks went from 00:00 to 01:00 on 2018-11-04.
+    process.env.TZ = "America/Sao_Paulo";
+    try {
+      const [start, end] = localDay("2018-11-04");
+      expect(new Date(start).getHours()).toBe(1);
+      expect(end).toBe(new Date(2018, 10, 5).getTime());
+      expect(new Date(end).getHours()).toBe(0);
+    } finally {
+      if (tz === undefined) delete process.env.TZ;
+      else process.env.TZ = tz;
+    }
+  });
+
+  it("takes since and until over MCP, and refuses another date format", async () => {
+    aged("Old", "2026-11-01");
+    aged("New", "2026-12-01");
+    vault.refresh();
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await buildServer(vault).connect(serverSide);
+    const client = new Client({ name: "test", version: "1.0.0" });
+    await client.connect(clientSide);
+    const found = await client.callTool({
+      name: "search_notes",
+      arguments: { query: "quarterly", since: "2026-11-20" },
+    });
+    const text = (found.content as Array<{ text: string }>)[0]!.text;
+    expect(text).toContain("New");
+    expect(text).not.toContain("Old");
+    const bad = await client.callTool({
+      name: "search_notes",
+      arguments: { query: "quarterly", since: "12/01/2026" },
+    });
+    expect(bad.isError).toBe(true);
+    await client.close();
+  });
+});
+
 describe("index CLI", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -422,11 +625,17 @@ describe("index CLI", () => {
     vi.resetModules();
   });
 
-  async function indexCommand(args: string[], provider: ReturnType<typeof vi.fn>) {
+  /** Run `big-brain index`, with a fake model and the add-on present unless `installed` is false. */
+  async function indexCommand(
+    args: string[],
+    provider: ReturnType<typeof vi.fn>,
+    installed = true,
+  ) {
     vi.resetModules();
     vi.doMock("../src/core/embeddings.js", async (importOriginal) => ({
       ...(await importOriginal<typeof import("../src/core/embeddings.js")>()),
       createEmbeddingProvider: provider,
+      embeddingsAddOnInstalled: () => installed,
     }));
     const { Command } = await import("commander");
     const parse = vi.spyOn(Command.prototype, "parseAsync").mockImplementation(async function () {
@@ -450,6 +659,22 @@ describe("index CLI", () => {
     await indexCommand(["--status"], provider);
     expect(provider).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledWith(expect.stringContaining(`model ${fakeProvider.id}`));
+  });
+
+  it("explains the missing add-on instead of failing, for index and its status", async () => {
+    enableEmbeddings();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+      throw new Error("CLI exited");
+    });
+    const provider = vi.fn().mockResolvedValue(fakeProvider);
+    await indexCommand([], provider, false);
+    await indexCommand(["--status"], provider, false);
+    expect(exit).not.toHaveBeenCalled();
+    expect(provider).not.toHaveBeenCalled();
+    const out = log.mock.calls.flat().join("\n");
+    expect(out.match(/needs @huggingface\/transformers/g)).toHaveLength(2);
   });
 
   it("refuses to rebuild through a cache folder that links outside the vault", async () => {

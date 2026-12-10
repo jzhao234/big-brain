@@ -8,7 +8,7 @@
     "authorEmail": ""
   },
   "embeddings": {
-    "enabled": false,
+    "enabled": true,
     "model": "Xenova/all-MiniLM-L6-v2"
   }
 }
