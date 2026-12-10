@@ -88,6 +88,9 @@ function versions(vault: Vault, note: Note, limit: number): Located[] {
   ]);
   const inVault = (repoPath: string) =>
     repoPath.startsWith(prefix) ? repoPath.slice(prefix.length) : repoPath;
+  // A path outside the vault's folder (a vault kept in a subfolder of a
+  // repository) is not one of its notes: history stops where the note came in.
+  const visible = (repoPath: string) => repoPath.startsWith(prefix);
   const result: Located[] = [];
   // With -z every field ends in NUL, which no path or message can contain:
   // a header (RECORD, then FIELD-separated values), then for a commit that
@@ -110,6 +113,7 @@ function versions(vault: Vault, note: Note, limit: number): Located[] {
     const second = twoPaths ? (tokens[i++] ?? "") : undefined;
     const repoPath = second ?? first;
     if (!/^[0-9a-f]{40,64}$/.test(commit) || repoPath === "") continue;
+    if (!visible(repoPath)) break;
     const base = {
       commit,
       date,
@@ -119,9 +123,10 @@ function versions(vault: Vault, note: Note, limit: number): Located[] {
       path: inVault(repoPath),
       repoPath,
     };
-    if (change === "C") {
-      // A copy: the note began here, as a copy of another file whose older
-      // history --follow would go on to list. That history is not this note's.
+    if (change === "C" || (change === "R" && !visible(first))) {
+      // A copy, or a move in from outside: the note began here as far as this
+      // vault is concerned. The older history --follow would go on to list
+      // belongs to another file, or to a place this vault doesn't cover.
       result.push({ ...base, change: "A" });
       break;
     }

@@ -283,6 +283,26 @@ describe("review findings", () => {
     expect(fs.readFileSync(vault.get("Plan")!.absPath, "utf8")).toBe("resolved\n");
   });
 
+  it("starts a note's history where it moved into the vault's folder", () => {
+    const vault = makeVault("brain");
+    const id = ["-c", "user.name=T", "-c", "user.email=t@x"];
+    fs.mkdirSync(path.join(repo, "notes"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "notes", "Plan.md"), "SECRET FROM OUTSIDE\n");
+    git(["add", "-A"]);
+    git([...id, "commit", "-q", "-m", "outside"]);
+    fs.writeFileSync(path.join(repo, "notes", "Plan.md"), "public text\n");
+    git([...id, "commit", "-q", "-am", "scrub"]);
+    fs.mkdirSync(path.join(dir, "notes"), { recursive: true });
+    git(["mv", "notes/Plan.md", "brain/notes/Plan.md"]);
+    git([...id, "commit", "-q", "-m", "move in"]);
+    vault.refresh();
+    const versions = noteHistory(vault, "Plan").versions;
+    expect(versions.map((v) => [v.message, v.change, v.previousPath])).toEqual([
+      ["move in", "A", undefined],
+    ]);
+    expect(noteDiff(vault, "Plan").diff).not.toContain("SECRET");
+  });
+
   it("says when a revert was not committed", () => {
     const vault = makeVault();
     vault.createNote({ title: "Plan", folder: "notes", body: "one" });
