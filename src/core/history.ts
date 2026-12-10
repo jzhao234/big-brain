@@ -6,7 +6,10 @@
  * Commits are only ever named by hashes git itself printed for this note's
  * history, so a caller's text never reaches git as a revision or an option.
  */
-import { hasChanges, isGitRepo, readGit } from "./git.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { hasChanges, isGitRepo, readGit, readGitBytes } from "./git.js";
 import type { Note } from "./types.js";
 import type { Vault } from "./vault.js";
 import { canonicalNotePath } from "./write.js";
@@ -75,6 +78,8 @@ function versions(vault: Vault, note: Note, limit: number): Located[] {
     // note's history (and revert_note could restore that note's text). Only
     // near-identical moves are followed.
     "-M90%",
+    // A merge that changed the note (a resolved conflict) is a version too.
+    "--diff-merges=first-parent",
     `--max-count=${limit}`,
     `--format=${RECORD}%H${FIELD}%cI${FIELD}%an${FIELD}%cn${FIELD}%s`,
     "--name-status",
@@ -84,46 +89,46 @@ function versions(vault: Vault, note: Note, limit: number): Located[] {
   const inVault = (repoPath: string) =>
     repoPath.startsWith(prefix) ? repoPath.slice(prefix.length) : repoPath;
   const result: Located[] = [];
-  // Each record: the header, NUL, a newline, then status and path(s), each
-  // ended by NUL. -z keeps paths with quotes or tabs unescaped.
-  for (const record of out.split(RECORD).slice(1)) {
-    const [header = "", ...rest] = record.split("\0");
-    const [commit = "", date = "", author = "", committerName = "", message = ""] =
-      header.split(FIELD);
-    const fields = rest.map((f) => f.replace(/^\n/, "")).filter((f) => f !== "");
-    const status = fields[0] ?? "";
+  // With -z every field ends in NUL, which no path or message can contain:
+  // a header (RECORD, then FIELD-separated values), then for a commit that
+  // touched the note a newline-led status and one path, or two for a move.
+  // Read in that order, so a path holding RECORD or FIELD is still a path.
+  const tokens = out.split("\0");
+  let i = 0;
+  while (i < tokens.length) {
+    const token = tokens[i++]!;
+    if (!token.startsWith(RECORD)) continue;
+    const [commit = "", date = "", author = "", committerName = "", ...subject] = token
+      .slice(RECORD.length)
+      .split(FIELD);
+    const status = tokens[i]?.startsWith("\n") ? tokens[i]!.slice(1) : undefined;
+    if (status === undefined || !/^[A-Z]\d*$/.test(status)) continue; // no change listed
+    i++;
     const change = status.charAt(0);
-    const moved = (change === "R" || change === "C") && fields.length >= 3;
-    const repoPath = moved ? fields[2]! : (fields[1] ?? "");
+    const twoPaths = change === "R" || change === "C";
+    const first = tokens[i++] ?? "";
+    const second = twoPaths ? (tokens[i++] ?? "") : undefined;
+    const repoPath = second ?? first;
     if (!/^[0-9a-f]{40,64}$/.test(commit) || repoPath === "") continue;
-    if (change === "C") {
-      // A copy: the note began here, as a copy of another file whose older
-      // history --follow would go on to list. That history is not this note's.
-      result.push({
-        commit,
-        date,
-        author,
-        committer: committerName,
-        message,
-        change: "A",
-        path: inVault(repoPath),
-        repoPath,
-      });
-      break;
-    }
-    const previousRepoPath = moved ? fields[1] : undefined;
-    result.push({
+    const base = {
       commit,
       date,
       author,
       committer: committerName,
-      message,
-      change,
+      message: subject.join(FIELD),
       path: inVault(repoPath),
       repoPath,
-      ...(previousRepoPath !== undefined
-        ? { previousPath: inVault(previousRepoPath), previousRepoPath }
-        : {}),
+    };
+    if (change === "C") {
+      // A copy: the note began here, as a copy of another file whose older
+      // history --follow would go on to list. That history is not this note's.
+      result.push({ ...base, change: "A" });
+      break;
+    }
+    result.push({
+      ...base,
+      change,
+      ...(change === "R" ? { previousPath: inVault(first), previousRepoPath: first } : {}),
     });
   }
   return result;
@@ -181,7 +186,7 @@ function repoRoot(vault: Vault): string {
 }
 
 /** Diff options that never run a configured external program. */
-const PLAIN_DIFF = ["--no-color", "--no-ext-diff", "--no-textconv", "-M"];
+const PLAIN_DIFF = ["--no-color", "--no-ext-diff", "--no-textconv"];
 
 export interface NoteDiff {
   note: Note;
@@ -215,18 +220,26 @@ export function noteDiff(
     if (!latest) throw new Error(`${note.path} has no commits yet`);
     version = latest;
   }
-  const root = repoRoot(vault);
   let diff: string;
   if (opts.since !== undefined) {
-    const prefix = readGit(vault.dir, ["rev-parse", "--show-prefix"]).trim();
-    const current = `${prefix}${canonicalNotePath(vault.dir, note.path)}`;
-    const paths = [...new Set([version.repoPath, current])];
-    diff = readGit(root, ["diff", ...PLAIN_DIFF, version.commit, "--", ...paths]);
+    // The two texts themselves, not two paths in two trees: a moved note's
+    // old path may hold a different note by now, which must not show up.
+    const before = version.change === "D" ? "" : blobText(vault, version);
+    diff = textDiff(before, fs.readFileSync(note.absPath, "utf8"), version.path, note.path);
   } else {
     const paths = [version.previousRepoPath, version.repoPath].filter(
       (p): p is string => p !== undefined,
     );
-    diff = readGit(root, ["show", ...PLAIN_DIFF, "--format=", version.commit, "--", ...paths]);
+    diff = readGit(repoRoot(vault), [
+      "show",
+      ...PLAIN_DIFF,
+      "-M90%",
+      "--diff-merges=first-parent",
+      "--format=",
+      version.commit,
+      "--",
+      ...paths,
+    ]);
   }
   const truncated = diff.length > MAX_DIFF_CHARS;
   return {
@@ -236,6 +249,44 @@ export function noteDiff(
     diff: truncated ? diff.slice(0, MAX_DIFF_CHARS) : diff,
     truncated,
   };
+}
+
+function blobText(vault: Vault, version: Located): string {
+  return readGit(repoRoot(vault), ["cat-file", "blob", `${version.commit}:${version.repoPath}`]);
+}
+
+/**
+ * A unified diff of two texts, by `git diff --no-index` on two private
+ * temporary files, labelled with the note's paths.
+ */
+function textDiff(before: string, after: string, beforePath: string, afterPath: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "big-brain-diff-"));
+  try {
+    fs.writeFileSync(path.join(dir, "a"), before, { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, "b"), after, { mode: 0o600 });
+    let out: string;
+    try {
+      out = readGit(dir, ["diff", "--no-index", ...PLAIN_DIFF, "--", "a", "b"]);
+    } catch (err) {
+      // Exit status 1 means "the files differ"; its output is the diff.
+      const status = (err as { status?: unknown }).status;
+      const stdout = (err as { stdout?: unknown }).stdout;
+      if (status !== 1 || typeof stdout !== "string") throw err;
+      out = stdout;
+    }
+    const lines = out.split("\n");
+    const firstHunk = lines.findIndex((l) => l.startsWith("@@"));
+    const head = firstHunk === -1 ? lines.length : firstHunk;
+    for (let i = 0; i < head; i++) {
+      const line = lines[i]!;
+      if (line.startsWith("diff --git ")) lines[i] = `diff --git a/${beforePath} b/${afterPath}`;
+      else if (line === "--- a/a") lines[i] = `--- a/${beforePath}`;
+      else if (line === "+++ b/b") lines[i] = `+++ b/${afterPath}`;
+    }
+    return lines.join("\n");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /** A note's full text as it was right after `commit`, for Vault.revertNote. */
@@ -250,12 +301,24 @@ export function versionText(
       `${version.commit.slice(0, 7)} deleted ${version.path}; pick the version before it`,
     );
   }
-  const text = readGit(repoRoot(vault), [
-    "cat-file",
-    "blob",
-    `${version.commit}:${version.repoPath}`,
-  ]);
-  return { version: publicVersion(version), text };
+  return { version: publicVersion(version), text: blobText(vault, version) };
+}
+
+/**
+ * The note's bytes as last committed (HEAD), or undefined when HEAD doesn't
+ * have it. Compared with the file itself, so an edit hidden from `git
+ * status` (assume-unchanged, skip-worktree) still counts. Throws when git
+ * fails, so a caller can't mistake a failure for "nothing to lose".
+ */
+export function committedBytes(vault: Vault, note: Note): Buffer | undefined {
+  const prefix = readGit(vault.dir, ["rev-parse", "--show-prefix"]).trim();
+  const spec = `HEAD:${prefix}${canonicalNotePath(vault.dir, note.path)}`;
+  try {
+    readGit(repoRoot(vault), ["rev-parse", "--verify", "--quiet", `${spec}`]);
+  } catch {
+    return undefined;
+  }
+  return readGitBytes(repoRoot(vault), ["cat-file", "blob", spec]);
 }
 
 /** "abc1234 2026-12-09 Claude Code: big-brain: append life/x.md" */

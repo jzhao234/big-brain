@@ -695,8 +695,10 @@ program
   .requiredOption("--to <hash>", "a commit from `big-brain history`")
   .action((refWords: string[], opts: { to: string }) => {
     try {
-      const { note, version } = openVault().revertNote(refWords.join(" "), opts.to);
+      const { note, version, committed } = openVault().revertNote(refWords.join(" "), opts.to);
       console.log(pc.green(`Reverted ${note.path} to ${versionLine(version)}`));
+      if (!committed)
+        console.log(pc.yellow("Not committed: git.autoCommit is off or the commit failed"));
     } catch (err) {
       fail(err);
     }

@@ -199,6 +199,117 @@ describe("revertNote", () => {
   });
 });
 
+describe("review findings", () => {
+  it("refuses a revert over an edit git status can't see (assume-unchanged)", () => {
+    const vault = makeVault();
+    vault.createNote({ title: "Plan", folder: "notes", body: "one" });
+    vault.appendToNote("Plan", "two");
+    const first = noteHistory(vault, "Plan").versions[1]!.commit;
+    git(["update-index", "--assume-unchanged", "notes/Plan.md"], dir);
+    fs.appendFileSync(vault.get("Plan")!.absPath, "hidden edit\n");
+    expect(() => vault.revertNote("Plan", first)).toThrow(/never committed/);
+    expect(fs.readFileSync(vault.get("Plan")!.absPath, "utf8")).toContain("hidden edit");
+  });
+
+  it("keeps repository paths under diff.relative, never reading a same-named file elsewhere", () => {
+    const vault = makeVault("brain");
+    fs.mkdirSync(path.join(repo, "notes"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "notes", "Plan.md"), "OUTSIDE THE VAULT\n");
+    git(["add", "-A"]);
+    git(["-c", "user.name=T", "-c", "user.email=t@x", "commit", "-q", "-m", "outside"]);
+    vault.createNote({ title: "Plan", folder: "notes", body: "inside one" });
+    vault.appendToNote("Plan", "inside two");
+    git(["config", "diff.relative", "true"]);
+    const [latest, first] = noteHistory(vault, "Plan").versions;
+    expect(latest!.path).toBe("notes/Plan.md");
+    vault.revertNote("Plan", first!.commit);
+    const text = fs.readFileSync(path.join(dir, "notes", "Plan.md"), "utf8");
+    expect(text).toContain("inside one");
+    expect(text).not.toContain("OUTSIDE");
+  });
+
+  it("parses file names holding the separators it uses", () => {
+    const vault = makeVault();
+    const odd = "notes/Other.md\x1eextra.md";
+    fs.mkdirSync(path.join(dir, "notes"), { recursive: true });
+    fs.writeFileSync(path.join(dir, odd), "odd one\n");
+    fs.writeFileSync(path.join(dir, "notes/Other.md"), "plain one\n");
+    git(["add", "-A"]);
+    git(["-c", "user.name=T", "-c", "user.email=t@x", "commit", "-q", "-m", "both"]);
+    fs.writeFileSync(path.join(dir, odd), "odd two\n");
+    git(["add", "-A"]);
+    git(["-c", "user.name=T", "-c", "user.email=t@x", "commit", "-q", "-m", "odd two"]);
+    vault.refresh();
+    const versions = noteHistory(vault, odd).versions;
+    expect(versions.map((v) => v.path)).toEqual([odd, odd]);
+    vault.revertNote(odd, versions[1]!.commit);
+    expect(fs.readFileSync(path.join(dir, odd), "utf8")).toBe("odd one\n");
+  });
+
+  it("diffs a moved note against its own old text, not whatever reuses its old path", () => {
+    const vault = makeVault();
+    vault.createNote({ title: "Plan", folder: "notes", body: "original" });
+    const first = noteHistory(vault, "Plan").versions[0]!.commit;
+    vault.archiveNote("Plan");
+    vault.createNote({ title: "Plan", folder: "notes", body: "A DIFFERENT NOTE" });
+    const since = noteDiff(vault, "archive/notes/Plan.md", { since: first });
+    expect(since.diff).not.toContain("DIFFERENT");
+    expect(since.diff.trim()).toBe("");
+  });
+
+  it("lists a merge that resolved a conflict, and can revert to it", () => {
+    const vault = makeVault();
+    vault.createNote({ title: "Plan", folder: "notes", body: "base" });
+    const id = ["-c", "user.name=T", "-c", "user.email=t@x"];
+    git(["checkout", "-q", "-b", "other"]);
+    fs.writeFileSync(vault.get("Plan")!.absPath, "other side\n");
+    git([...id, "commit", "-qam", "other"]);
+    git(["checkout", "-q", "-"]);
+    fs.writeFileSync(vault.get("Plan")!.absPath, "main side\n");
+    git([...id, "commit", "-qam", "main"]);
+    try {
+      git([...id, "merge", "-q", "other", "-m", "merge"]);
+    } catch {
+      // the conflict is the point
+    }
+    fs.writeFileSync(vault.get("Plan")!.absPath, "resolved\n");
+    git(["add", "-A"]);
+    git([...id, "commit", "-q", "-m", "merge resolved"]);
+    vault.appendToNote("Plan", "later");
+    const merge = noteHistory(vault, "Plan").versions.find((v) => v.message === "merge resolved");
+    expect(merge).toBeDefined();
+    expect(noteDiff(vault, "Plan", { commit: merge!.commit }).diff).toContain("+resolved");
+    vault.revertNote("Plan", merge!.commit);
+    expect(fs.readFileSync(vault.get("Plan")!.absPath, "utf8")).toBe("resolved\n");
+  });
+
+  it("says when a revert was not committed", () => {
+    const vault = makeVault();
+    vault.createNote({ title: "Plan", folder: "notes", body: "one" });
+    vault.appendToNote("Plan", "two");
+    const first = noteHistory(vault, "Plan").versions[1]!.commit;
+    fs.writeFileSync(path.join(dir, "brain.config.json"), JSON.stringify({ name: "History" }));
+    const manual = new Vault(dir);
+    expect(manual.revertNote("Plan", first).committed).toBe(false);
+    expect(manual.get("Plan")!.body).not.toContain("two");
+  });
+
+  it("restores a version byte for byte, line endings included", () => {
+    const vault = makeVault();
+    const file = path.join(dir, "notes", "Win.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "a\r\nb\r\n");
+    git(["add", "-A"]);
+    git(["-c", "user.name=T", "-c", "user.email=t@x", "commit", "-q", "-m", "crlf"]);
+    fs.writeFileSync(file, "a\nb\n");
+    git(["-c", "user.name=T", "-c", "user.email=t@x", "commit", "-q", "-am", "lf"]);
+    vault.refresh();
+    const crlf = noteHistory(vault, "Win").versions[1]!.commit;
+    expect(vault.revertNote("Win", crlf).committed).toBe(true);
+    expect(fs.readFileSync(file, "utf8")).toBe("a\r\nb\r\n");
+  });
+});
+
 describe("who made each commit", () => {
   it("names the assistant as committer and keeps the owner as author", () => {
     const vault = makeVault();

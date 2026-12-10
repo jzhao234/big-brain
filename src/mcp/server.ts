@@ -744,7 +744,10 @@ export function buildServer(vault: Vault, options: ServerOptions = {}): McpServe
     async ({ ref, to }) =>
       fresh(() => {
         const result = vault.revertNote(ref, to);
-        return text(`Reverted ${result.note.path} to ${versionLine(result.version)}`);
+        const unsaved = result.committed
+          ? ""
+          : " (not committed: git.autoCommit is off or the commit failed)";
+        return text(`Reverted ${result.note.path} to ${versionLine(result.version)}${unsaved}`);
       }),
   );
 

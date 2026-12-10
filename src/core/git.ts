@@ -26,12 +26,39 @@ function git(
 }
 
 /**
+ * Settings that would change the shape of output parsed here: paths made
+ * relative to the current folder (diff.relative), signature lines in log
+ * output, and color codes.
+ */
+const STABLE_OUTPUT = [
+  "-c",
+  "diff.relative=false",
+  "-c",
+  "log.showSignature=false",
+  "-c",
+  "color.ui=never",
+];
+
+/**
  * Run a read-only git command in the vault with every pathspec taken
  * literally (a note named `a*b.md` is that file, not a pattern). Throws on
  * failure; callers decide what a failure means.
  */
 export function readGit(vaultDir: string, args: string[]): string {
-  return git(vaultDir, args, LOCAL_GIT_TIMEOUT_MS, { GIT_LITERAL_PATHSPECS: "1" });
+  return git(vaultDir, [...STABLE_OUTPUT, ...args], LOCAL_GIT_TIMEOUT_MS, {
+    GIT_LITERAL_PATHSPECS: "1",
+  });
+}
+
+/** readGit, returning the exact bytes (a file's content from `cat-file`). */
+export function readGitBytes(vaultDir: string, args: string[]): Buffer {
+  return execFileSync("git", [...STABLE_OUTPUT, ...args], {
+    cwd: vaultDir,
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: LOCAL_GIT_TIMEOUT_MS,
+    maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_LITERAL_PATHSPECS: "1" },
+  });
 }
 
 const committer = new AsyncLocalStorage<string>();
