@@ -198,7 +198,7 @@ Saving still depends on the agent choosing to. `big-brain unlogged` closes the g
 "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "big-brain unlogged --format claude", "timeout": 20 } ] } ] }
 ```
 
-The agent gets the commit subjects and the note's name, and decides what is worth a line; "nothing to add" is a fine answer, and it is not asked again about the same commits. Only commits from the session and the last day count, never merges or other people's commits, and the vault's own repository is skipped. The hook reads the session transcript for its start time only, writes nothing to the vault, and on any problem lets the agent stop. Run `big-brain unlogged` by hand to see the same list, or `--format json` for scripts.
+The agent gets the commit subjects, quoted as data, and the note's name, and decides what is worth a line; "nothing to add" is a fine answer, and it is not asked again about the same commits. Only commits in the checked-out history count that you authored during the session and within the last day, never merges, other people's commits or another worktree's branch; and the vault's own repository, in any worktree, is skipped. "Recorded" means the note changed after the commit (for unowned work, today's or yesterday's daily note). The hook reads the session transcript for its start time only, writes nothing to the vault, keeps one small record per session under `$XDG_STATE_HOME/big-brain/stop-hook/`, and when anything is missing or fails it lets the agent stop. Run `big-brain unlogged` by hand to see the same list, or `--format json` for scripts.
 
 ## Skills
 
