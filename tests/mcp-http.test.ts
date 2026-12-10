@@ -359,6 +359,28 @@ describe("remote MCP server", () => {
     }
   });
 
+  it("limits a client's requests by its own address, whatever headers it sends", async () => {
+    const endpoint = await listen({ token: testToken, requestsPerMinute: 2 });
+    // Without Cloudflare in front, Cf-Connecting-IP is the client's to forge.
+    const ping = (forged: string) =>
+      fetch(endpoint, {
+        method: "POST",
+        headers: {
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+          authorization: "Bearer wrong-token-of-at-least-thirty-two-chars",
+          "cf-connecting-ip": forged,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+    expect((await ping("198.51.100.1")).status).toBe(401);
+    expect((await ping("198.51.100.2")).status).toBe(401);
+    const limited = await ping("198.51.100.3");
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toMatchObject({ error: { code: -32000 } });
+    expect(limited.headers.get("ratelimit-policy")).toContain("q=2");
+  });
+
   it("lets an authenticated MCP client discover and call Big Brain tools", async () => {
     const endpoint = await startServer();
     client = new Client({ name: "remote-test", version: "1.0.0" });
@@ -434,6 +456,29 @@ describe("remote MCP server behind Cloudflare Access", () => {
     const { tools } = await client.listTools();
 
     expect(tools.map((tool) => tool.name)).toContain("search_notes");
+  });
+
+  it("limits each client Cloudflare names, since all arrive through the tunnel", async () => {
+    const endpoint = await listen({
+      cloudflareAccess: { teamDomain: "bb-test", audience, keys: accessKeys },
+      requestsPerMinute: 2,
+    });
+    const signed = await assertion();
+    const ping = (client: string) =>
+      fetch(endpoint, {
+        method: "POST",
+        headers: {
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": signed,
+          "cf-connecting-ip": client,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+    expect((await ping("203.0.113.1")).status).toBe(200);
+    expect((await ping("203.0.113.1")).status).toBe(200);
+    expect((await ping("203.0.113.1")).status).toBe(429);
+    expect((await ping("203.0.113.2")).status).toBe(200);
   });
 
   it("takes the team name alone, as Zero Trust settings show it", async () => {
