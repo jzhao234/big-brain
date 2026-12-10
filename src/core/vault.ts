@@ -3,7 +3,8 @@ import path from "node:path";
 import { globSync } from "tinyglobby";
 import { folderTypeMap, loadConfig } from "./config.js";
 import { stringifyNote } from "./frontmatter.js";
-import { autoCommit } from "./git.js";
+import { autoCommit, hasChanges } from "./git.js";
+import { type NoteVersion, versionText } from "./history.js";
 import { parseNote } from "./parse.js";
 import { SearchIndex } from "./search.js";
 import type { BrainConfig, Note, NoteLink, SearchOptions, SearchResult } from "./types.js";
@@ -277,7 +278,12 @@ export class Vault {
    * Low-level note mutation primitive used by domain operations. The latest
    * file is re-read while holding a cross-process lock, then replaced atomically.
    */
-  mutateNote(ref: string, operation: string, mutate: (note: Note) => string): Note {
+  mutateNote(
+    ref: string,
+    operation: string,
+    mutate: (note: Note) => string,
+    message?: string,
+  ): Note {
     this.refresh();
     const initial = this.get(ref);
     if (!initial) throw new Error(`Note not found: ${ref}`);
@@ -299,7 +305,7 @@ export class Vault {
       if (!reloaded) throw new Error(`Failed to read back updated note: ${notePath}`);
       return reloaded;
     });
-    this.commit(`big-brain: ${operation} ${updated.path}`, [updated.path]);
+    this.commit(message ?? `big-brain: ${operation} ${updated.path}`, [updated.path]);
     return updated;
   }
 
@@ -423,6 +429,36 @@ export class Vault {
       assertFrontmatterReadable(note);
       return stringifyNote(`\n${body.replace(/^\n+/, "")}`, note.frontmatter);
     });
+  }
+
+  /**
+   * Put a note back exactly as it was right after `commit` (a hash from its
+   * history), as a new commit: history is never rewritten, so a revert can
+   * itself be reverted. Refused while the note has edits that were never
+   * committed, since the old version would replace them with no copy kept.
+   */
+  revertNote(ref: string, commit: string): { note: Note; version: NoteVersion } {
+    this.refresh();
+    const current = this.get(ref);
+    if (!current) throw new Error(`Note not found: ${ref}`);
+    const { version, text } = versionText(this, current, commit);
+    const short = version.commit.slice(0, 7);
+    const note = this.mutateNote(
+      current.path,
+      "revert",
+      (note) => {
+        if (hasChanges(this.dir, [canonicalNotePath(this.dir, note.path)])) {
+          throw new Error(
+            `${note.path} has changes that were never committed; commit or undo them before reverting`,
+          );
+        }
+        const old = toLF(text);
+        if (old === note.raw) throw new Error(`${note.path} already matches ${short}`);
+        return old;
+      },
+      `big-brain: revert ${current.path} to ${short}`,
+    );
+    return { note, version };
   }
 
   /** Move a note into the archive folder (non-destructive delete). */

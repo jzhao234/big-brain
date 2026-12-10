@@ -34,6 +34,7 @@ import {
   hasGitHooks,
   installGitHooks,
 } from "../core/git-hooks.js";
+import { DEFAULT_HISTORY, noteDiff, noteHistory, versionLine } from "../core/history.js";
 import { renderOverview, vaultOverview } from "../core/overview.js";
 import { createProject, listProjects, setProjectStatus } from "../core/projects.js";
 import { relatedNotes } from "../core/related.js";
@@ -643,6 +644,59 @@ program
       console.log(pc.bold("← backlinks"));
       if (backlinks.length === 0) console.log(pc.dim("  (none)"));
       for (const b of backlinks) console.log(`  ${b.title} ${pc.dim(b.path)}`);
+    } catch (err) {
+      fail(err);
+    }
+  });
+
+program
+  .command("history <ref...>")
+  .description("list the commits that changed a note, newest first (follows moves)")
+  .option("-n, --limit <n>", "how many commits", String(DEFAULT_HISTORY))
+  .option("--json", "print JSON")
+  .action((refWords: string[], opts: { limit: string; json?: boolean }) => {
+    try {
+      const history = noteHistory(openVault(), refWords.join(" "), parseLimit(opts.limit));
+      if (opts.json) {
+        console.log(JSON.stringify({ ...history, note: history.note.path }, null, 2));
+        return;
+      }
+      console.log(pc.bold(`History of ${history.note.path}`));
+      if (history.uncommitted) console.log(pc.yellow("  (uncommitted changes on disk)"));
+      if (history.versions.length === 0) console.log(pc.dim("  (no commits yet)"));
+      for (const v of history.versions) console.log(`  ${versionLine(v)}`);
+    } catch (err) {
+      fail(err);
+    }
+  });
+
+program
+  .command("diff <ref...>")
+  .description(
+    "show what a commit changed in a note (default: its latest), or all changes --since one",
+  )
+  .option("--commit <hash>", "a commit from `big-brain history`: show what it changed")
+  .option("--since <hash>", "a commit from `big-brain history`: show what changed after it")
+  .action((refWords: string[], opts: { commit?: string; since?: string }) => {
+    try {
+      const result = noteDiff(openVault(), refWords.join(" "), opts);
+      const label = result.mode === "since" ? "Changes since" : "Change in";
+      console.error(pc.bold(`${label} ${versionLine(result.version)}`));
+      process.stdout.write(result.diff.trim() === "" ? "(no differences)\n" : result.diff);
+      if (result.truncated) console.error(pc.yellow("… (diff cut to fit)"));
+    } catch (err) {
+      fail(err);
+    }
+  });
+
+program
+  .command("revert <ref...>")
+  .description("put a note back as it was right after a commit, as a new commit")
+  .requiredOption("--to <hash>", "a commit from `big-brain history`")
+  .action((refWords: string[], opts: { to: string }) => {
+    try {
+      const { note, version } = openVault().revertNote(refWords.join(" "), opts.to);
+      console.log(pc.green(`Reverted ${note.path} to ${versionLine(version)}`));
     } catch (err) {
       fail(err);
     }

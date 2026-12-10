@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,14 +7,44 @@ import type { GitConfig } from "./types.js";
 const LOCAL_GIT_TIMEOUT_MS = 10_000;
 const PUSH_TIMEOUT_MS = 120_000;
 
-function git(vaultDir: string, args: string[], timeout = LOCAL_GIT_TIMEOUT_MS): string {
+function git(
+  vaultDir: string,
+  args: string[],
+  timeout = LOCAL_GIT_TIMEOUT_MS,
+  env: Record<string, string> = {},
+): string {
   return execFileSync("git", args, {
     cwd: vaultDir,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     timeout,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    // History can be long: a note's full log or a large diff must not hit
+    // the default 1 MB output cap.
+    maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env },
   });
+}
+
+/**
+ * Run a read-only git command in the vault with every pathspec taken
+ * literally (a note named `a*b.md` is that file, not a pattern). Throws on
+ * failure; callers decide what a failure means.
+ */
+export function readGit(vaultDir: string, args: string[]): string {
+  return git(vaultDir, args, LOCAL_GIT_TIMEOUT_MS, { GIT_LITERAL_PATHSPECS: "1" });
+}
+
+const committer = new AsyncLocalStorage<string>();
+
+/**
+ * Run `fn` with the commits it makes credited to `name` as their committer,
+ * so `git log --format=%cn` shows which assistant made each change. The
+ * author stays the vault's owner: the assistant acts for them. A committer
+ * set in the environment wins (a scheduled review tags its own commits that
+ * way), and so does running without a name.
+ */
+export function commitAs<T>(name: string | undefined, fn: () => T): T {
+  return name ? committer.run(name, fn) : fn();
 }
 
 export function isGitRepo(vaultDir: string): boolean {
@@ -24,7 +55,7 @@ export function isGitRepo(vaultDir: string): boolean {
   }
 }
 
-function hasChanges(vaultDir: string, paths: string[]): boolean {
+export function hasChanges(vaultDir: string, paths: string[]): boolean {
   try {
     return git(vaultDir, ["status", "--porcelain", "--", ...literalPathspecs(paths)]).trim() !== "";
   } catch {
@@ -86,8 +117,16 @@ export function autoCommit(
     // source path is gone from both index and worktree, so re-running `add`
     // after a locked commit would fail on an unmatched pathspec.
     retryWhileLocked(() => git(vaultDir, ["add", "-A", "--", ...pathspecs]));
+    const agent = committer.getStore();
+    const env: Record<string, string> =
+      agent && !process.env.GIT_COMMITTER_NAME ? { GIT_COMMITTER_NAME: agent } : {};
     retryWhileLocked(() =>
-      git(vaultDir, [...identity, "commit", "-q", "-m", message, "--only", "--", ...pathspecs]),
+      git(
+        vaultDir,
+        [...identity, "commit", "-q", "-m", message, "--only", "--", ...pathspecs],
+        LOCAL_GIT_TIMEOUT_MS,
+        env,
+      ),
     );
 
     if (cfg.autoPush) pushInBackground(vaultDir);

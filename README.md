@@ -34,13 +34,13 @@ claude mcp add --scope user big-brain -- big-brain-mcp --vault ~/brain
 ## What you get
 
 - **Plain markdown files.** No database and no lock-in. Open the vault in Obsidian, grep it, or put it in git.
-- **An MCP server with 24 tools:** search, capture, daily logs, projects, tasks, the link graph, related notes, and a vault health check.
+- **An MCP server with 27 tools:** search, capture, daily logs, projects, tasks, the link graph, related notes, note history, and a vault health check.
 - **A CLI for humans:** `big-brain status`, `big-brain capture`, `big-brain tasks`, and more.
 - **Skills for Claude Code, Codex, and Antigravity** (`/brain`, `/capture`, `/weekly`), installed with one command.
 - **Projects as the unit of work.** Each project is one file with a goal, checkbox tasks, and a running log.
 - **Deterministic retrieval first:** fuzzy full-text search with title boosting, `[[wikilink]]` backlinks, tags, and frontmatter filters. No API keys, and it works offline.
 - **Optional local semantic search.** Turn on `embeddings.enabled` and a small on-device model (via `@huggingface/transformers`) adds meaning-based matches, fused with full-text search by Reciprocal Rank Fusion. Paraphrases match, exact terms still count, and nothing leaves your machine. It also powers `related_notes`. See [docs/vault-spec.md](docs/vault-spec.md#search--embeddings-hybrid-retrieval).
-- **Optional git auto-commit and push.** Turn on `git.autoCommit` and every note write from any tool commits only the files it touched; add `git.autoPush` to push in the background so your other machines stay in sync. A git failure never blocks a save: if the commit fails the note is still saved, and if the push fails the commit stays local until the next push.
+- **Optional git auto-commit and push.** Turn on `git.autoCommit` and every note write from any tool commits only the files it touched; add `git.autoPush` to push in the background so your other machines stay in sync. A git failure never blocks a save: if the commit fails the note is still saved, and if the push fails the commit stays local until the next push. Each commit names the assistant that made it as git's committer (you stay the author), and `note_history`, `diff_note` and `revert_note` let any assistant see who changed a note, what changed, and put it back.
 - **Edits that don't damage notes.** Writes are atomic and locked per note, keep each note's line endings, never land inside code blocks or frontmatter, refuse to rewrite frontmatter they can't parse, and refuse to write anywhere that resolves outside the vault (such as through a symlink). [docs/vault-spec.md](docs/vault-spec.md#known-limits) lists the edge cases these don't cover.
 
 Requires Node 22.12 or newer. big-brain is pre-1.0: it's used daily, but minor versions may still change behavior; see the [changelog](CHANGELOG.md).
@@ -107,7 +107,7 @@ agy mcp list           # expect: big-brain  stdio  enabled  ...
 
 **Other local MCP clients:** any client that speaks MCP over stdio works the same way. For clients without MCP, the CLI's `--json` output makes the vault scriptable.
 
-**Remote MCP preview:** Big Brain can expose the same 24 tools through an authenticated Streamable HTTP endpoint:
+**Remote MCP preview:** Big Brain can expose the same 27 tools through an authenticated Streamable HTTP endpoint:
 
 ```bash
 export BIG_BRAIN_MCP_TOKEN="$(openssl rand -hex 32)"
@@ -148,6 +148,7 @@ The whole point is that you never re-feed context. The assistant **loads** a sma
 | Fix a passage | *"Auth's summary is out of date, fix it"* | `big-brain edit "Auth" --old "…" --new "…"` |
 | Change metadata | *"set Auth's due date to …"* | `big-brain frontmatter "Auth" due=2026-11-01` |
 | Retire a note | *"archive that note"* | `big-brain archive "Auth"` |
+| Undo a change | *"who changed Auth yesterday? put it back"* | `big-brain history "Auth"`, then `big-brain revert "Auth" --to <hash>` |
 
 **Review:** `/weekly` runs a guided pass: triage the inbox, prune projects, reschedule overdue tasks, fix broken links, and **consolidate**: `big-brain doctor` flags Summaries that fell behind their Log, bloated notes and near-duplicates, and the review proposes Summary refreshes, Log trims, merges and stale-fact fixes for your approval. Capture and search keep a brain useful; consolidation keeps it trustworthy.
 
@@ -353,6 +354,7 @@ It works on a phone too, with a tab for each pane. It listens on loopback only. 
 | `list_tasks` / `add_task` / `complete_task` / `update_task` | Checkbox tasks across the vault; `update_task` reschedules, reprioritizes, rewords, reopens, or cancels one in place |
 | `note_links` | Outgoing links + backlinks for a note |
 | `related_notes` | Related notes with reasons: links, co-citations, rare shared tags, title mentions, semantic similarity |
+| `note_history` / `diff_note` / `revert_note` | A note's commits (who, when, which assistant), what one changed, and putting a note back as it was after a commit, as a new commit |
 | `list_tags` / `vault_health` | Tag census; broken links, frontmatter that doesn't parse, stale projects, Summaries behind their Log, bloated/duplicate notes, overdue tasks |
 
 Plus three MCP prompts: `orient`, `weekly-review`, `process-inbox`.
@@ -373,13 +375,16 @@ big-brain capture <text>        quick capture           big-brain doctor
 big-brain daily [--log "..."]   daily note / journal    big-brain index [--status|--rebuild]
 big-brain append <note> <text>  append [--heading H]    big-brain frontmatter <note> k=v ...
 big-brain archive <note>        archive (non-destructive delete)
+big-brain history <note>        its commits: who, when, which assistant
+big-brain diff <note> [--commit H | --since H]   what a commit changed, or everything since one
+big-brain revert <note> --to H  put it back as it was after commit H (a new commit)
 big-brain edit <note> --old T --new T   replace one exact passage (--all for every match)
 big-brain agents status|install|save|render   agent setup from the vault (see Agent profiles)
 big-brain ui                    browse the vault: graph, folders, link matrix (read-only)
 big-brain install-skills        add Claude Code skills  big-brain mcp   run the MCP server
 ```
 
-`search`, `related`, `tasks`, `projects`, and `doctor` take `--json` for scripting. `task done` and `task update` take a task id or its text: a task's whole text wins over longer tasks that contain it, and an ambiguous fragment lists the candidates. Put `--` before `append` text that starts with `-` (a list item), or it is read as an option. `frontmatter` reads each value as YAML, like `key: value` in the file: `'tags=[work, llm]'` is a list, `due=2026-11-01` stays a date string, and `key=null` (or `key=`) removes the key. Quote any assignment that contains spaces, or the shell splits it into separate arguments.
+`search`, `related`, `tasks`, `projects`, `history`, and `doctor` take `--json` for scripting. `task done` and `task update` take a task id or its text: a task's whole text wins over longer tasks that contain it, and an ambiguous fragment lists the candidates. Put `--` before `append` text that starts with `-` (a list item), or it is read as an option. `frontmatter` reads each value as YAML, like `key: value` in the file: `'tags=[work, llm]'` is a list, `due=2026-11-01` stays a date string, and `key=null` (or `key=`) removes the key. Quote any assignment that contains spaces, or the shell splits it into separate arguments.
 
 ## Design principles
 

@@ -57,10 +57,12 @@ describe("MCP lookups", () => {
       .sort();
     expect(readOnly).toEqual([
       "brain_overview",
+      "diff_note",
       "list_notes",
       "list_projects",
       "list_tags",
       "list_tasks",
+      "note_history",
       "note_links",
       "read_note",
       "related_notes",

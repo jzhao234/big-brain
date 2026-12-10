@@ -12,6 +12,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import { createRemoteJWKSet, type JWTVerifyGetKey, errors as joseErrors, jwtVerify } from "jose";
 import type { Vault } from "../core/vault.js";
+import { agentFromUserAgent } from "./agent.js";
 import { buildServer } from "./server.js";
 import { webUiRouter } from "./web-ui.js";
 
@@ -366,7 +367,9 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
   );
 
   app.post("/mcp", async (req: Request, res: Response) => {
-    const server = buildServer(vault);
+    // Stateless: no request carries the client's name from its initialize,
+    // so the User-Agent names who to credit for commits.
+    const server = buildServer(vault, { agent: agentFromUserAgent(req.get("user-agent")) });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
