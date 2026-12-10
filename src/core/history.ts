@@ -68,7 +68,7 @@ function versions(vault: Vault, note: Note, limit: number): Located[] {
   } catch {
     return []; // no commits yet
   }
-  const prefix = readGit(vault.dir, ["rev-parse", "--show-prefix"]).trim();
+  const prefix = vaultPrefix(vault);
   const out = readGit(vault.dir, [
     "log",
     "-z",
@@ -185,13 +185,29 @@ function findVersion(vault: Vault, note: Note, commit: string): Located {
   return matches[0]!;
 }
 
+/** One line of git output, without its newline (a path may end in a space). */
+function line(out: string): string {
+  return out.replace(/\r?\n$/, "");
+}
+
 /** The repository root, where paths from `git log` are relative to. */
 function repoRoot(vault: Vault): string {
-  return readGit(vault.dir, ["rev-parse", "--show-toplevel"]).trim();
+  return line(readGit(vault.dir, ["rev-parse", "--show-toplevel"]));
+}
+
+/** The vault folder's path inside the repository ("" at its root, else ending in /). */
+function vaultPrefix(vault: Vault): string {
+  return line(readGit(vault.dir, ["rev-parse", "--show-prefix"]));
 }
 
 /** Diff options that never run a configured external program. */
-const PLAIN_DIFF = ["--no-color", "--no-ext-diff", "--no-textconv"];
+const PLAIN_DIFF = [
+  "--no-color",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+];
 
 export interface NoteDiff {
   note: Note;
@@ -229,8 +245,8 @@ export function noteDiff(
   if (opts.since !== undefined) {
     // The two texts themselves, not two paths in two trees: a moved note's
     // old path may hold a different note by now, which must not show up.
-    const before = version.change === "D" ? "" : blobText(vault, version);
-    diff = textDiff(before, fs.readFileSync(note.absPath, "utf8"), version.path, note.path);
+    const before = version.change === "D" ? Buffer.alloc(0) : blobBytes(vault, version);
+    diff = textDiff(before, fs.readFileSync(note.absPath), version.path, note.path);
   } else {
     const paths = [version.previousRepoPath, version.repoPath].filter(
       (p): p is string => p !== undefined,
@@ -256,74 +272,108 @@ export function noteDiff(
   };
 }
 
-function blobText(vault: Vault, version: Located): string {
-  return readGit(repoRoot(vault), ["cat-file", "blob", `${version.commit}:${version.repoPath}`]);
+function blobBytes(vault: Vault, version: Located): Buffer {
+  return readGitBytes(repoRoot(vault), [
+    "cat-file",
+    "blob",
+    `${version.commit}:${version.repoPath}`,
+  ]);
 }
 
 /**
- * A unified diff of two texts, by `git diff --no-index` on two private
- * temporary files, labelled with the note's paths.
+ * A unified diff of two versions, by `git diff --no-index` on private
+ * temporary copies saved under the note's own paths, so git writes (and
+ * quotes, if need be) the headers itself.
  */
-function textDiff(before: string, after: string, beforePath: string, afterPath: string): string {
+function textDiff(before: Buffer, after: Buffer, beforePath: string, afterPath: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "big-brain-diff-"));
   try {
-    fs.writeFileSync(path.join(dir, "a"), before, { mode: 0o600 });
-    fs.writeFileSync(path.join(dir, "b"), after, { mode: 0o600 });
-    let out: string;
+    const a = path.join("a", ...beforePath.split("/"));
+    const b = path.join("b", ...afterPath.split("/"));
+    for (const [file, bytes] of [
+      [a, before],
+      [b, after],
+    ] as const) {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(dir, file), bytes, { mode: 0o600 });
+    }
     try {
-      out = readGit(dir, ["diff", "--no-index", ...PLAIN_DIFF, "--", "a", "b"]);
+      return readGit(dir, [
+        "diff",
+        "--no-index",
+        ...PLAIN_DIFF.slice(0, 3),
+        "--no-prefix",
+        "--",
+        a,
+        b,
+      ]);
     } catch (err) {
       // Exit status 1 means "the files differ"; its output is the diff.
       const status = (err as { status?: unknown }).status;
       const stdout = (err as { stdout?: unknown }).stdout;
       if (status !== 1 || typeof stdout !== "string") throw err;
-      out = stdout;
+      return stdout;
     }
-    const lines = out.split("\n");
-    const firstHunk = lines.findIndex((l) => l.startsWith("@@"));
-    const head = firstHunk === -1 ? lines.length : firstHunk;
-    for (let i = 0; i < head; i++) {
-      const line = lines[i]!;
-      if (line.startsWith("diff --git ")) lines[i] = `diff --git a/${beforePath} b/${afterPath}`;
-      else if (line === "--- a/a") lines[i] = `--- a/${beforePath}`;
-      else if (line === "+++ b/b") lines[i] = `+++ b/${afterPath}`;
-    }
-    return lines.join("\n");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
-/** A note's full text as it was right after `commit`, for Vault.revertNote. */
-export function versionText(
-  vault: Vault,
-  note: Note,
-  commit: string,
-): { version: NoteVersion; text: string } {
+export interface RevertSource {
+  version: NoteVersion;
+  /** The git blob id of the note at that version. */
+  blob: string;
+  /** Its exact bytes. */
+  bytes: Buffer;
+}
+
+/** A note as it was right after `commit`, for Vault.revertNote. */
+export function versionText(vault: Vault, note: Note, commit: string): RevertSource {
   const version = findVersion(vault, note, commit);
   if (version.change === "D") {
     throw new Error(
       `${version.commit.slice(0, 7)} deleted ${version.path}; pick the version before it`,
     );
   }
-  return { version: publicVersion(version), text: blobText(vault, version) };
+  const root = repoRoot(vault);
+  const spec = `${version.commit}:${version.repoPath}`;
+  return {
+    version: publicVersion(version),
+    blob: line(readGit(root, ["rev-parse", "--verify", "--quiet", spec])),
+    bytes: readGitBytes(root, ["cat-file", "blob", spec]),
+  };
+}
+
+export interface NoteState {
+  /** Blob id in the last commit (HEAD), if it has the note. */
+  head?: string;
+  /** Blob id staged in the index, if any (none while a merge conflict is open). */
+  staged?: string;
+  /** Blob id the file on disk would get, through git's own filters (line endings). */
+  file: string;
 }
 
 /**
- * The note's bytes as last committed (HEAD), or undefined when HEAD doesn't
- * have it. Compared with the file itself, so an edit hidden from `git
- * status` (assume-unchanged, skip-worktree) still counts. Throws when git
- * fails, so a caller can't mistake a failure for "nothing to lose".
+ * The note as committed, as staged and as on disk, as git blob ids. Throws
+ * when git fails, so a caller can't mistake a failure for "nothing to lose".
+ * Comparing the file through git's filters keeps a clean checkout with
+ * converted line endings (core.autocrlf) clean.
  */
-export function committedBytes(vault: Vault, note: Note): Buffer | undefined {
-  const prefix = readGit(vault.dir, ["rev-parse", "--show-prefix"]).trim();
-  const spec = `HEAD:${prefix}${canonicalNotePath(vault.dir, note.path)}`;
-  try {
-    readGit(repoRoot(vault), ["rev-parse", "--verify", "--quiet", `${spec}`]);
-  } catch {
-    return undefined;
-  }
-  return readGitBytes(repoRoot(vault), ["cat-file", "blob", spec]);
+export function noteState(vault: Vault, note: Note): NoteState {
+  const root = repoRoot(vault);
+  const repoPath = `${vaultPrefix(vault)}${canonicalNotePath(vault.dir, note.path)}`;
+  const id = (spec: string) => {
+    try {
+      return line(readGit(root, ["rev-parse", "--verify", "--quiet", spec])) || undefined;
+    } catch {
+      return undefined; // not there
+    }
+  };
+  return {
+    head: id(`HEAD:${repoPath}`),
+    staged: id(`:0:${repoPath}`),
+    file: line(readGit(root, ["hash-object", `--path=${repoPath}`, "--", note.absPath])),
+  };
 }
 
 /** "abc1234 2026-12-09 Claude Code: big-brain: append life/x.md" */

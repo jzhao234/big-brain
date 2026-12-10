@@ -27,17 +27,19 @@ function git(
 
 /**
  * Settings that would change the shape of output parsed here: paths made
- * relative to the current folder (diff.relative), signature lines in log
- * output, and color codes.
+ * relative to the current folder (diff.relative), signature lines and the
+ * root commit in log output, the log's text encoding, diff path prefixes,
+ * and color codes.
  */
 const STABLE_OUTPUT = [
-  "-c",
   "diff.relative=false",
-  "-c",
+  "diff.noprefix=false",
+  "diff.mnemonicPrefix=false",
   "log.showSignature=false",
-  "-c",
+  "log.showRoot=true",
+  "i18n.logOutputEncoding=UTF-8",
   "color.ui=never",
-];
+].flatMap((setting) => ["-c", setting]);
 
 /**
  * Run a read-only git command in the vault with every pathspec taken

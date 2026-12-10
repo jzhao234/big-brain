@@ -4,7 +4,7 @@ import { globSync } from "tinyglobby";
 import { folderTypeMap, loadConfig } from "./config.js";
 import { stringifyNote } from "./frontmatter.js";
 import { autoCommit } from "./git.js";
-import { committedBytes, type NoteVersion, versionText } from "./history.js";
+import { type NoteVersion, noteState, type RevertSource, versionText } from "./history.js";
 import { parseNote } from "./parse.js";
 import { SearchIndex } from "./search.js";
 import type { BrainConfig, Note, NoteLink, SearchOptions, SearchResult } from "./types.js";
@@ -429,8 +429,8 @@ export class Vault {
   /**
    * Put a note back exactly as it was right after `commit` (a hash from its
    * history), byte for byte, as a new commit: history is never rewritten, so
-   * a revert can itself be reverted. Refused unless the file on disk is
-   * exactly its last committed version, since anything else would be lost.
+   * a revert can itself be reverted. Refused unless the note on disk and in
+   * the index is exactly its last commit, since anything else would be lost.
    * `committed` says whether the revert was committed (auto-commit may be
    * off, or the commit may have failed).
    */
@@ -441,33 +441,35 @@ export class Vault {
     this.refresh();
     const current = this.get(ref);
     if (!current) throw new Error(`Note not found: ${ref}`);
-    const { version, text } = versionText(this, current, commit);
-    const short = version.commit.slice(0, 7);
     const notePath = current.path;
+    let source: RevertSource | undefined;
     const updated = withNoteLock(this.dir, notePath, () => {
       const note = this.reloadPath(notePath);
       if (!note) throw new Error(`Note changed or moved before it could be reverted: ${notePath}`);
-      const onDisk = fs.readFileSync(note.absPath);
-      const committed = committedBytes(this, note);
-      if (committed === undefined || !committed.equals(onDisk)) {
+      // Chosen under the lock, from the note that is here now: one archived
+      // and replaced meanwhile has a history of its own.
+      source = versionText(this, note, commit);
+      const state = noteState(this, note);
+      if (state.head === undefined || state.staged !== state.head || state.file !== state.head) {
         throw new Error(
           `${note.path} has changes that were never committed; commit or undo them before reverting`,
         );
       }
-      if (onDisk.equals(Buffer.from(text, "utf8"))) {
-        throw new Error(`${note.path} already matches ${short}`);
+      if (state.file === source.blob) {
+        throw new Error(`${note.path} already matches ${source.version.commit.slice(0, 7)}`);
       }
       // Checked under the lock, right before writing, as mutateNote does.
       this.assertInsideVault(note.absPath);
-      atomicWriteFile(note.absPath, text);
+      atomicWriteFile(note.absPath, source.bytes);
       const reloaded = this.reloadPath(notePath);
       if (!reloaded) throw new Error(`Failed to read back reverted note: ${notePath}`);
       return reloaded;
     });
-    this.commit(`big-brain: revert ${notePath} to ${short}`, [notePath]);
+    const { version, blob } = source!;
+    this.commit(`big-brain: revert ${notePath} to ${version.commit.slice(0, 7)}`, [notePath]);
     let committed = false;
     try {
-      committed = committedBytes(this, updated)?.equals(Buffer.from(text, "utf8")) === true;
+      committed = noteState(this, updated).head === blob;
     } catch {
       // best effort: report it as not committed
     }

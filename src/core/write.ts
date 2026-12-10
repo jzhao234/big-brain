@@ -148,7 +148,7 @@ function lexists(p: string): boolean {
  * file is written where it really lives: the link stays a link, and the
  * temporary file never lands in a folder the link merely passes through.
  */
-export function atomicWriteFile(linkOrFile: string, content: string): void {
+export function atomicWriteFile(linkOrFile: string, content: string | Uint8Array): void {
   const file = lexists(linkOrFile) ? fs.realpathSync(linkOrFile) : linkOrFile;
   const dir = path.dirname(file);
   // Short, fixed-length name: a long target filename plus a suffix could pass
@@ -160,7 +160,8 @@ export function atomicWriteFile(linkOrFile: string, content: string): void {
 
   try {
     fd = fs.openSync(temp, "wx", mode);
-    fs.writeFileSync(fd, content, "utf8");
+    if (typeof content === "string") fs.writeFileSync(fd, content, "utf8");
+    else fs.writeFileSync(fd, content);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;

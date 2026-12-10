@@ -330,6 +330,154 @@ describe("review findings", () => {
   });
 });
 
+describe("review findings, round two", () => {
+  const id = ["-c", "user.name=T", "-c", "user.email=t@x"];
+
+  it("refuses a revert over an edit that is only staged", () => {
+    const vault = makeVault();
+    vault.createNote({ title: "Plan", folder: "notes", body: "one" });
+    vault.appendToNote("Plan", "two");
+    const first = noteHistory(vault, "Plan").versions[1]!.commit;
+    const file = vault.get("Plan")!.absPath;
+    const committed = fs.readFileSync(file);
+    fs.appendFileSync(file, "staged three\n");
+    git(["add", "notes/Plan.md"], dir);
+    fs.writeFileSync(file, committed);
+    expect(() => vault.revertNote("Plan", first)).toThrow(/never committed/);
+    expect(git(["show", ":notes/Plan.md"], dir)).toContain("staged three");
+  });
+
+  it("keeps a vault folder name's spaces when checking for uncommitted edits", () => {
+    const vault = makeVault(" brain");
+    vault.createNote({ title: "Plan", folder: "notes", body: "one" });
+    vault.appendToNote("Plan", "two");
+    const first = noteHistory(vault, "Plan").versions[1]!.commit;
+    const unsaved = "UNSAVED EDIT\n";
+    fs.mkdirSync(path.join(repo, "brain", "notes"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "brain", "notes", "Plan.md"), unsaved);
+    git(["add", "-A", "brain"]);
+    git([...id, "commit", "-q", "-m", "sibling"]);
+    fs.writeFileSync(vault.get("Plan")!.absPath, unsaved);
+    expect(() => vault.revertNote("Plan", first)).toThrow(/never committed/);
+    expect(fs.readFileSync(vault.get("Plan")!.absPath, "utf8")).toBe(unsaved);
+  });
+
+  it("restores bytes that aren't UTF-8 exactly", () => {
+    const vault = makeVault();
+    const file = path.join(dir, "notes", "Old.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const latin1 = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]);
+    fs.writeFileSync(file, latin1);
+    git(["add", "-A"]);
+    git([...id, "commit", "-q", "-m", "latin1"]);
+    fs.writeFileSync(file, "new\n");
+    git([...id, "commit", "-q", "-am", "utf8"]);
+    vault.refresh();
+    vault.revertNote("Old", noteHistory(vault, "Old").versions[1]!.commit);
+    expect(fs.readFileSync(file).equals(latin1)).toBe(true);
+  });
+
+  it("treats a clean checkout with converted line endings (core.autocrlf) as clean", () => {
+    const vault = makeVault();
+    git(["config", "core.autocrlf", "true"]);
+    const file = path.join(dir, "notes", "Win.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "a\r\nb\r\n");
+    git(["add", "-A"]);
+    git([...id, "commit", "-q", "-m", "crlf"]);
+    vault.refresh();
+    vault.appendToNote("Win", "c");
+    const first = noteHistory(vault, "Win").versions[1]!.commit;
+    expect(vault.revertNote("Win", first).committed).toBe(true);
+    expect(fs.readFileSync(file, "utf8").replace(/\r/g, "")).toBe("a\nb\n");
+  });
+
+  it("lists a merge that took the other side's version", () => {
+    const vault = makeVault();
+    vault.createNote({ title: "Plan", folder: "notes", body: "base" });
+    const file = vault.get("Plan")!.absPath;
+    git(["checkout", "-q", "-b", "other"]);
+    fs.writeFileSync(file, "other side\n");
+    git([...id, "commit", "-qam", "other"]);
+    git(["checkout", "-q", "-"]);
+    fs.writeFileSync(file, "main side\n");
+    git([...id, "commit", "-qam", "main"]);
+    try {
+      git([...id, "merge", "-q", "other", "-m", "merge"]);
+    } catch {
+      // the conflict is the point
+    }
+    fs.writeFileSync(file, "other side\n");
+    git(["add", "-A"]);
+    git([...id, "commit", "-q", "-m", "took other"]);
+    const messages = noteHistory(vault, "Plan").versions.map((v) => v.message);
+    expect(messages).toContain("took other");
+    expect(messages).toContain("main");
+  });
+
+  it("reads history whatever log output settings the repository has", () => {
+    const vault = makeVault();
+    vault.createNote({ title: "Plan", folder: "notes", body: "one" });
+    git(["config", "i18n.logOutputEncoding", "UTF-16"]);
+    git(["config", "log.showSignature", "true"]);
+    expect(noteHistory(vault, "Plan").versions).toHaveLength(1);
+  });
+
+  it("lists a note added in the repository's first commit (log.showRoot=false)", () => {
+    repo = fs.mkdtempSync(path.join(os.tmpdir(), "bb-history-"));
+    dir = repo;
+    git(["init", "-q"]);
+    fs.writeFileSync(
+      path.join(dir, "brain.config.json"),
+      JSON.stringify({ name: "History", git: { autoCommit: true } }),
+    );
+    fs.mkdirSync(path.join(dir, "notes"));
+    fs.writeFileSync(path.join(dir, "notes", "First.md"), "first\n");
+    git(["add", "-A"]);
+    git([...id, "commit", "-q", "-m", "root"]);
+    git(["config", "log.showRoot", "false"]);
+    const vault = new Vault(dir);
+    expect(noteHistory(vault, "First").versions.map((v) => v.message)).toEqual(["root"]);
+    expect(noteDiff(vault, "First").diff).toContain("+first");
+  });
+
+  it("writes diff headers with the note's paths whatever the diff prefix settings", () => {
+    const vault = makeVault();
+    vault.createNote({ title: "Plan", folder: "notes", body: "one" });
+    vault.appendToNote("Plan", "two");
+    const first = noteHistory(vault, "Plan").versions[1]!.commit;
+    for (const [key, value] of [
+      ["diff.mnemonicPrefix", "true"],
+      ["diff.noprefix", "true"],
+    ]) {
+      git(["config", key!, value!]);
+      for (const diff of [
+        noteDiff(vault, "Plan", { since: first }).diff,
+        noteDiff(vault, "Plan").diff,
+      ]) {
+        expect(diff).toContain("--- a/notes/Plan.md");
+        expect(diff).toContain("+++ b/notes/Plan.md");
+      }
+      git(["config", "--unset", key!]);
+    }
+  });
+
+  it("quotes an unusual file name in a diff's headers, as git does", () => {
+    const vault = makeVault();
+    const odd = "notes/a\nb.md";
+    fs.mkdirSync(path.join(dir, "notes"), { recursive: true });
+    fs.writeFileSync(path.join(dir, odd), "one\n");
+    git(["add", "-A"]);
+    git([...id, "commit", "-q", "-m", "odd"]);
+    fs.writeFileSync(path.join(dir, odd), "two\n");
+    vault.refresh();
+    const first = noteHistory(vault, odd).versions[0]!.commit;
+    const diff = noteDiff(vault, odd, { since: first }).diff;
+    expect(diff).toContain('--- "a/notes/a\\nb.md"');
+    expect(diff.split("\n")).not.toContain("b.md");
+  });
+});
+
 describe("who made each commit", () => {
   it("names the assistant as committer and keeps the owner as author", () => {
     const vault = makeVault();
