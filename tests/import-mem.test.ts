@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runDoctor } from "../src/core/doctor.js";
 import { collectionTag, importMem } from "../src/core/import-mem.js";
 import { Vault } from "../src/core/vault.js";
+import { createFileExclusive } from "../src/core/write.js";
 
 let root: string;
 let dir: string;
@@ -278,6 +279,8 @@ describe("importMem: names, links and large exports", () => {
     expect(new Set(files.map((f) => f.toLowerCase())).size).toBe(3);
     for (const f of files)
       expect(Buffer.byteLength(path.posix.basename(f))).toBeLessThanOrEqual(240);
+    // Each link keeps its own file, though the two names differ only in case.
+    expect(read("imports/mem/Uses.md")).toContain("![a](attachments/Chart.png)");
     expect(read("imports/mem/Uses.md")).toContain("![b](attachments/chart%202.png)");
     expect(fs.readFileSync(path.join(dir, "imports/mem/attachments/chart 2.png"), "utf8")).toBe(
       "lower",
@@ -347,6 +350,60 @@ describe("importMem: names, links and large exports", () => {
     expect(Number(git(["rev-list", "--count", "HEAD"]).trim())).toBe(before + 1);
     expect(git(["show", "--stat", "--format=", "HEAD"])).toContain("260 files changed");
     expect(git(["status", "--porcelain"]).trim()).toBe("");
+  });
+});
+
+describe("importMem: second review", () => {
+  it("never replaces a file that appears just before it lands", () => {
+    const target = path.join(root, "made-meanwhile.md");
+    fs.writeFileSync(target, "an editor's note");
+    expect(createFileExclusive(target, { content: "imported" })).toBe(false);
+    fs.writeFileSync(path.join(root, "source.bin"), "big attachment");
+    expect(createFileExclusive(target, { copyFrom: path.join(root, "source.bin") })).toBe(false);
+    expect(fs.readFileSync(target, "utf8")).toBe("an editor's note");
+    expect(fs.readdirSync(root).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    const fresh = path.join(root, "fresh.bin");
+    expect(createFileExclusive(fresh, { copyFrom: path.join(root, "source.bin") })).toBe(true);
+    expect(fs.readFileSync(fresh, "utf8")).toBe("big attachment");
+  });
+
+  it("refuses an ignored or symlinked-out folder in a dry run, as the real run does", () => {
+    const vault = makeVault({ ignore: ["imports/**"] });
+    write("notes/One.md", "# One\n");
+    expect(() => importMem(vault, src, { dryRun: true })).toThrow(/ignored by the vault/);
+    expect(() => importMem(vault, src)).toThrow(/ignored by the vault/);
+    // Refused before anything was written.
+    expect(fs.existsSync(path.join(dir, "imports"))).toBe(false);
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "bb-outside-"));
+    try {
+      fs.symlinkSync(outside, path.join(dir, "elsewhere"));
+      const fresh = new Vault(dir);
+      expect(() => importMem(fresh, src, { folder: "elsewhere/mem", dryRun: true })).toThrow(
+        /outside the vault/,
+      );
+      expect(fs.readdirSync(outside)).toEqual([]);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("imports a read-only attachment as an ordinary file", () => {
+    const vault = makeVault();
+    write("attachments/locked.pdf", "pdf");
+    fs.chmodSync(path.join(src, "attachments/locked.pdf"), 0o444);
+    write("notes/Doc.md", "[pdf](../attachments/locked.pdf)\n");
+    importMem(vault, src);
+    const copy = path.join(dir, "imports/mem/attachments/locked.pdf");
+    expect(fs.readFileSync(copy, "utf8")).toBe("pdf");
+    expect(fs.statSync(copy).mode & 0o200).toBe(0o200);
+  });
+
+  it("keeps an HTML attribute whole when the path holds its quote character", () => {
+    const vault = makeVault();
+    write("attachments/O'Brien.pdf", "pdf");
+    write("notes/Doc.md", "<a href='../attachments/O%27Brien.pdf'>file</a>\n");
+    importMem(vault, src);
+    expect(read("imports/mem/Doc.md")).toContain("<a href='attachments/O%27Brien.pdf'>file</a>");
   });
 });
 

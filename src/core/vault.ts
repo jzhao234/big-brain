@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { globSync } from "tinyglobby";
 import { folderTypeMap, loadConfig } from "./config.js";
@@ -11,9 +12,9 @@ import type { BrainConfig, Note, NoteLink, SearchOptions, SearchResult } from ".
 import { nameKey, openFence, safeFilename, todayISO, toLF, toPosix } from "./util.js";
 import {
   assertInside,
-  atomicCopyFile,
   atomicWriteFile,
   canonicalNotePath,
+  createFileExclusive,
   errorCode,
   realNotePath,
   withNoteLock,
@@ -155,10 +156,9 @@ export class Vault {
     }
   }
 
-  /** Rescan the vault, reparsing only files whose stat signature changed. */
-  refresh(): void {
-    const files = globSync("**/*.md", {
-      cwd: this.dir,
+  /** Which files a scan skips: tooling folders, templates, agents, and `ignore` globs. */
+  private scanOptions() {
+    return {
       ignore: [
         "node_modules/**",
         ".git/**",
@@ -169,7 +169,34 @@ export class Vault {
         ...this.config.ignore,
       ],
       dot: false,
-    });
+    };
+  }
+
+  /**
+   * The notes among `rels` a scan would skip, found before anything is
+   * written: the same glob runs over empty stand-ins in a temporary folder.
+   */
+  private hiddenFromScan(rels: string[]): string[] {
+    const notes = rels.filter((rel) => rel.toLowerCase().endsWith(".md"));
+    if (notes.length === 0) return [];
+    const mirror = fs.mkdtempSync(path.join(os.tmpdir(), "big-brain-scan-"));
+    try {
+      for (const rel of notes) {
+        fs.mkdirSync(path.join(mirror, path.dirname(rel)), { recursive: true });
+        fs.writeFileSync(path.join(mirror, rel), "");
+      }
+      const seen = new Set(
+        globSync("**/*.md", { cwd: mirror, ...this.scanOptions() }).map((p) => toPosix(p)),
+      );
+      return notes.filter((rel) => !seen.has(rel));
+    } finally {
+      fs.rmSync(mirror, { recursive: true, force: true });
+    }
+  }
+
+  /** Rescan the vault, reparsing only files whose stat signature changed. */
+  refresh(): void {
+    const files = globSync("**/*.md", { cwd: this.dir, ...this.scanOptions() });
     const seen = new Set<string>();
     for (const rel of files) {
       const posix = toPosix(rel);
@@ -690,8 +717,18 @@ export class Vault {
       // would be just as invisible.
       this.assertVisible(rel);
       this.assertWritable(rel);
-      return { ...file, rel, abs: path.join(this.dir, rel) };
+      const abs = path.join(this.dir, rel);
+      // A symlinked folder on the way would carry the file out of the vault.
+      this.assertInsideVault(abs);
+      return { ...file, rel, abs };
     });
+    // Checked before writing, so a dry run refuses exactly what a real run would.
+    const hidden = this.hiddenFromScan(planned.map((f) => f.rel));
+    if (hidden.length > 0) {
+      throw new Error(
+        `${hidden[0]} is ignored by the vault (brain.config.json ignore); choose another folder`,
+      );
+    }
     if (opts.dryRun) {
       const skipped = planned.filter((f) => pathTaken(f.abs)).map((f) => f.rel);
       const taken = new Set(skipped);
@@ -706,9 +743,13 @@ export class Vault {
           this.assertInsideVault(file.abs);
           this.assertWritable(file.rel);
           if (pathTaken(file.abs)) return undefined;
-          if ("copyFrom" in file) atomicCopyFile(file.abs, file.copyFrom);
-          else atomicWriteFile(file.abs, file.content);
-          return fs.lstatSync(file.abs);
+          // Created only if still absent: never replaces a file another
+          // program made since the check.
+          const created = createFileExclusive(
+            file.abs,
+            "copyFrom" in file ? { copyFrom: file.copyFrom } : { content: file.content },
+          );
+          return created ? fs.lstatSync(file.abs) : undefined;
         });
         if (written) {
           added.push({ rel: file.rel, abs: file.abs, written });

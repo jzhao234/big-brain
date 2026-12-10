@@ -284,6 +284,25 @@ function pathKey(p: string): string {
 }
 
 /**
+ * Paths looked up exactly (after NFC) first, then ignoring letter case only
+ * when that names a single entry: Chart.png and chart.png stay apart.
+ */
+function pathIndex<T>(entries: Array<[string, T]>): (p: string) => T | undefined {
+  const exact = new Map<string, T>();
+  const folded = new Map<string, T[]>();
+  for (const [p, value] of entries) {
+    exact.set(p.normalize("NFC"), value);
+    folded.set(pathKey(p), [...(folded.get(pathKey(p)) ?? []), value]);
+  }
+  return (p) => {
+    const hit = exact.get(p.normalize("NFC"));
+    if (hit !== undefined) return hit;
+    const loose = folded.get(pathKey(p));
+    return loose?.length === 1 ? loose[0] : undefined;
+  };
+}
+
+/**
  * Plan an import, then write it unless `dryRun`. Nothing in the vault is
  * replaced: a planned file that already exists is reported and skipped.
  * A dry run makes the same checks as a real one.
@@ -360,7 +379,7 @@ export function importMem(
   const all = [...notes, ...collections, ...(report ? [report] : [])];
   const noteSet = new Set(notes);
 
-  const byFrom = new Map(all.map((p) => [pathKey(p.doc.from), p]));
+  const byFrom = pathIndex(all.map((p) => [p.doc.from, p]));
   // Every name a [[link]] in the export may use for a note: its title, file
   // name, Mem id, and path inside the export. A name several notes share
   // (fifty "Weekly Standup" meetings) is ambiguous and never guessed at.
@@ -396,13 +415,12 @@ export function importMem(
     attachedKeys.add(pathKey(to));
     attachments.set(rel, to);
   }
-  const byAttachment = new Map([...attachments].map(([rel, to]) => [pathKey(rel), to]));
+  const byAttachment = pathIndex([...attachments]);
 
   const resolveTarget = (fromDir: string, target: string): Planned | string | undefined => {
     const resolved = path.posix.normalize(path.posix.join(fromDir, target));
     if (resolved.startsWith("../") || resolved === "..") return undefined;
-    const key = pathKey(resolved);
-    return byFrom.get(key) ?? byFrom.get(`${key}.md`) ?? byAttachment.get(key);
+    return byFrom(resolved) ?? byFrom(`${resolved}.md`) ?? byAttachment(resolved);
   };
 
   // Collections → tags on the notes they link to.
@@ -539,9 +557,10 @@ function sameFile(inVault: string, inExport: string): boolean {
   }
 }
 
+/** A path segment for a link: also ( ) for markdown, and ' for an HTML attribute. */
 function encodePathSegment(segment: string): string {
   return encodeURIComponent(segment).replace(
-    /[()]/g,
+    /[()']/g,
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
   );
 }
