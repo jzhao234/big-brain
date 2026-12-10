@@ -5,3 +5,7 @@ import os from "node:os";
 // template or signing behaves the same as on a fresh CI runner.
 process.env.GIT_CONFIG_GLOBAL = os.devNull;
 process.env.GIT_CONFIG_NOSYSTEM = "1";
+
+// Semantic search is on by default. Tests that want it inject a fake model;
+// the rest must not load a real one where the add-on happens to be installed.
+process.env.BIG_BRAIN_SEMANTIC = "off";

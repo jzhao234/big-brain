@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { BrainConfig } from "./types.js";
+import type { BrainConfig, EmbeddingsConfig } from "./types.js";
 
 export const CONFIG_FILENAME = "brain.config.json";
 
@@ -21,7 +21,7 @@ export const DEFAULT_CONFIG: BrainConfig = {
   ignore: [],
   staleProjectDays: 21,
   git: { autoCommit: false, autoPush: false },
-  embeddings: { enabled: false, model: "Xenova/all-MiniLM-L6-v2" },
+  embeddings: { enabled: true, model: "Xenova/all-MiniLM-L6-v2" },
   context: { maxChars: 4000, paths: [] },
   scopes: {},
 };
@@ -50,7 +50,7 @@ export function loadConfig(vaultDir: string): BrainConfig {
     folders,
     ignore: raw.ignore ?? [],
     git: { ...DEFAULT_CONFIG.git, ...(raw.git ?? {}) },
-    embeddings: { ...DEFAULT_CONFIG.embeddings, ...(raw.embeddings ?? {}) },
+    embeddings: semanticSwitch({ ...DEFAULT_CONFIG.embeddings, ...(raw.embeddings ?? {}) }),
     context: { ...DEFAULT_CONFIG.context, ...(raw.context ?? {}) },
     scopes: Object.fromEntries(
       Object.entries(raw.scopes ?? {}).map(([name, scope]) => [
@@ -67,6 +67,15 @@ export function loadConfig(vaultDir: string): BrainConfig {
       ]),
     ),
   };
+}
+
+/**
+ * `BIG_BRAIN_SEMANTIC=off` turns semantic search off for this process,
+ * whatever the vault says: for a quick run, CI, or tests that must not load
+ * the add-on's model.
+ */
+function semanticSwitch(embeddings: EmbeddingsConfig): EmbeddingsConfig {
+  return process.env.BIG_BRAIN_SEMANTIC === "off" ? { ...embeddings, enabled: false } : embeddings;
 }
 
 /**

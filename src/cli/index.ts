@@ -184,6 +184,8 @@ program
   .option("--tag <tag>", "tag filter")
   .option("-f, --folder <folder>", "folder prefix filter")
   .option("-s, --status <status>", "frontmatter status filter")
+  .option("--since <date>", "only notes changed on or after this date (YYYY-MM-DD)")
+  .option("--until <date>", "only notes changed on or before this date (YYYY-MM-DD)")
   .option("-n, --limit <n>", "max results", "20")
   .option("--lexical", "full-text only (skip semantic fusion even if enabled)")
   .option("--json", "JSON output")
@@ -195,6 +197,8 @@ program
         tag: opts.tag as string | undefined,
         folder: opts.folder as string | undefined,
         status: opts.status as string | undefined,
+        since: opts.since as string | undefined,
+        until: opts.until as string | undefined,
         limit: parseLimit(String(opts.limit)),
       };
       const query = words.join(" ");

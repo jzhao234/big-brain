@@ -1,6 +1,19 @@
 import MiniSearch from "minisearch";
 import type { Note, SearchOptions, SearchResult } from "./types.js";
 
+/** A YYYY-MM-DD date as [start, end) in local time, whatever the clock change that day. */
+export function localDay(date: string): [number, number] {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  const y = Number(m?.[1]);
+  const mo = Number(m?.[2]);
+  const d = Number(m?.[3]);
+  const start = new Date(y, mo - 1, d);
+  if (!m || start.getFullYear() !== y || start.getMonth() !== mo - 1 || start.getDate() !== d) {
+    throw new Error(`Not a date: ${date} (use YYYY-MM-DD)`);
+  }
+  return [start.getTime(), new Date(y, mo - 1, d + 1).getTime()];
+}
+
 /** Shared filter semantics for lexical and semantic search paths. */
 export function noteMatchesFilters(note: Note, opts: SearchOptions): boolean {
   const tag = opts.tag?.replace(/^#/, "").toLowerCase();
@@ -10,6 +23,8 @@ export function noteMatchesFilters(note: Note, opts: SearchOptions): boolean {
   if (tag && !note.tags.includes(tag)) return false;
   if (folder && !note.path.startsWith(`${folder}/`)) return false;
   if (opts.status && String(note.frontmatter.status ?? "") !== opts.status) return false;
+  if (opts.since !== undefined && note.mtimeMs < localDay(opts.since)[0]) return false;
+  if (opts.until !== undefined && note.mtimeMs >= localDay(opts.until)[1]) return false;
   return true;
 }
 
@@ -70,6 +85,9 @@ export class SearchIndex {
 
   search(query: string, notes: Map<string, Note>, opts: SearchOptions = {}): SearchResult[] {
     const limit = opts.limit ?? 20;
+    // A bad date is the caller's mistake: say so once, not "no matches".
+    if (opts.since !== undefined) localDay(opts.since);
+    if (opts.until !== undefined) localDay(opts.until);
 
     const filter = (result: { id: string }): boolean => {
       const note = notes.get(result.id);

@@ -183,13 +183,23 @@ export function buildServer(vault: Vault, options: ServerOptions = {}): McpServe
       title: "Search notes",
       annotations: READS,
       description:
-        "Search the vault: full-text (titles boosted, fuzzy + prefix matching), fused with local semantic search when the vault has embeddings enabled. Filter by type (note/project/daily/person/reference/area), tag, folder prefix, or frontmatter status.",
+        "Search the vault: full-text (titles boosted, fuzzy + prefix matching), fused with local semantic search (meaning-based matches) where its add-on is installed. Filter by type (note/project/daily/person/reference/area), tag, folder prefix, frontmatter status, or when a note last changed (since/until).",
       inputSchema: {
         query: z.string().describe("Search terms"),
         type: z.string().optional().describe("Restrict to a note type, e.g. 'project'"),
         tag: z.string().optional().describe("Restrict to notes with this tag (no #)"),
         folder: z.string().optional().describe("Restrict to a folder prefix, e.g. 'reference'"),
         status: z.string().optional().describe("Restrict by frontmatter status, e.g. 'active'"),
+        since: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .describe("Only notes changed on or after this date, YYYY-MM-DD"),
+        until: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .describe("Only notes changed on or before this date, YYYY-MM-DD"),
         limit: z.number().int().min(1).max(50).optional().describe("Max results (default 20)"),
       },
     },
