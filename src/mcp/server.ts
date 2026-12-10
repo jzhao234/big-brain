@@ -1,9 +1,11 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getDailyNote, logToDaily } from "../core/daily.js";
 import { runDoctor } from "../core/doctor.js";
 import { hybridSearch } from "../core/embeddings.js";
+import { commitAs } from "../core/git.js";
+import { DEFAULT_HISTORY, noteDiff, noteHistory, versionLine } from "../core/history.js";
 import { renderOverview, vaultOverview } from "../core/overview.js";
 import { createProject, listProjects, setProjectStatus } from "../core/projects.js";
 import { relatedNotes } from "../core/related.js";
@@ -12,6 +14,7 @@ import type { Note } from "../core/types.js";
 import { nowStamp, todayISO, toLF } from "../core/util.js";
 import type { Vault } from "../core/vault.js";
 import { VERSION } from "../core/version.js";
+import { agentName } from "./agent.js";
 
 /*
  * Tool hints (MCP annotations). Clients use them to decide what needs the
@@ -106,12 +109,23 @@ function taskRow(t: {
   };
 }
 
+export interface ServerOptions {
+  /**
+   * Who is calling, named in the committer field of every commit a tool
+   * makes. Defaults to the name the client sent when it connected; the HTTP
+   * server, whose requests carry no connection, passes one per request.
+   */
+  agent?: string;
+}
+
+type ToolCallback = (...args: unknown[]) => unknown;
+
 /**
  * Build the big-brain MCP server over a vault. Every handler calls
  * vault.refresh() first so edits made outside this process (editor, git pull,
  * another agent) are always visible.
  */
-export function buildServer(vault: Vault): McpServer {
+export function buildServer(vault: Vault, options: ServerOptions = {}): McpServer {
   const server = new McpServer(
     { name: "big-brain", version: VERSION },
     { instructions: SERVER_INSTRUCTIONS },
@@ -120,8 +134,22 @@ export function buildServer(vault: Vault): McpServer {
     vault.refresh();
     return fn();
   };
+  const caller = (): string | undefined => {
+    const client = server.server.getClientVersion();
+    return options.agent ?? agentName(client?.name, client?.title);
+  };
+  // Every tool runs credited to its caller, so its commits name the assistant.
+  const register = server.registerTool.bind(server) as unknown as (
+    name: string,
+    config: object,
+    cb: ToolCallback,
+  ) => RegisteredTool;
+  const tool = ((name: string, config: object, cb: ToolCallback) =>
+    register(name, config, (...args) =>
+      commitAs(caller(), () => cb(...args)),
+    )) as unknown as typeof server.registerTool;
 
-  server.registerTool(
+  tool(
     "brain_overview",
     {
       title: "Vault overview",
@@ -133,7 +161,7 @@ export function buildServer(vault: Vault): McpServer {
     async () => fresh(() => text(renderOverview(vaultOverview(vault)))),
   );
 
-  server.registerTool(
+  tool(
     "search_notes",
     {
       title: "Search notes",
@@ -158,7 +186,7 @@ export function buildServer(vault: Vault): McpServer {
     },
   );
 
-  server.registerTool(
+  tool(
     "related_notes",
     {
       title: "Related notes",
@@ -176,7 +204,7 @@ export function buildServer(vault: Vault): McpServer {
     },
   );
 
-  server.registerTool(
+  tool(
     "read_note",
     {
       title: "Read a note",
@@ -193,7 +221,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "create_note",
     {
       title: "Create a note",
@@ -231,7 +259,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "append_note",
     {
       title: "Append to a note",
@@ -251,7 +279,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "update_frontmatter",
     {
       title: "Update note frontmatter",
@@ -270,7 +298,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "edit_note",
     {
       title: "Edit a passage in a note",
@@ -296,7 +324,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "replace_note_body",
     {
       title: "Replace a note's body",
@@ -315,7 +343,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "archive_note",
     {
       title: "Archive a note",
@@ -331,7 +359,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "capture",
     {
       title: "Capture to inbox",
@@ -357,7 +385,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "daily_note",
     {
       title: "Get or create the daily note",
@@ -375,7 +403,7 @@ export function buildServer(vault: Vault): McpServer {
     async ({ date }) => fresh(() => text(renderNote(getDailyNote(vault, date)))),
   );
 
-  server.registerTool(
+  tool(
     "daily_log",
     {
       title: "Log to the daily note",
@@ -391,7 +419,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "list_notes",
     {
       title: "List notes",
@@ -421,7 +449,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "note_links",
     {
       title: "Note connections",
@@ -443,7 +471,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "list_tags",
     {
       title: "List tags",
@@ -454,7 +482,7 @@ export function buildServer(vault: Vault): McpServer {
     async () => fresh(() => json(vault.tags())),
   );
 
-  server.registerTool(
+  tool(
     "list_projects",
     {
       title: "List projects",
@@ -481,7 +509,7 @@ export function buildServer(vault: Vault): McpServer {
       ),
   );
 
-  server.registerTool(
+  tool(
     "create_project",
     {
       title: "Create a project",
@@ -517,7 +545,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "set_project_status",
     {
       title: "Set project status",
@@ -536,7 +564,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "list_tasks",
     {
       title: "List tasks",
@@ -557,7 +585,7 @@ export function buildServer(vault: Vault): McpServer {
     async (args) => fresh(() => json(listTasks(vault, args).map(taskRow))),
   );
 
-  server.registerTool(
+  tool(
     "add_task",
     {
       title: "Add a task",
@@ -586,7 +614,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "complete_task",
     {
       title: "Complete a task",
@@ -602,7 +630,7 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
     "update_task",
     {
       title: "Update a task",
@@ -640,7 +668,90 @@ export function buildServer(vault: Vault): McpServer {
       }),
   );
 
-  server.registerTool(
+  tool(
+    "note_history",
+    {
+      title: "Note history",
+      annotations: READS,
+      description:
+        "List the commits that changed a note, newest first: when, which assistant made the change (and for whom), and the commit message. Follows the note when it was moved or archived. Use it to find who changed what, then diff_note to see a change and revert_note to undo one.",
+      inputSchema: {
+        ref: z.string().describe("Note path, title, or alias"),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe(`How many commits to list (default ${DEFAULT_HISTORY})`),
+      },
+    },
+    async ({ ref, limit }) =>
+      fresh(() => {
+        const history = noteHistory(vault, ref, limit);
+        const lines = history.versions.map(versionLine);
+        if (history.uncommitted) lines.unshift("(uncommitted changes on disk)");
+        if (lines.length === 0) return text(`${history.note.path} has no commits yet.`);
+        return text(`History of ${history.note.path}, newest first:\n${lines.join("\n")}`);
+      }),
+  );
+
+  tool(
+    "diff_note",
+    {
+      title: "Show a change to a note",
+      annotations: READS,
+      description:
+        "Show, as a unified diff, what one commit changed in a note (default: its most recent commit). With since, show everything that changed from that version to the note as it is now, edits not yet committed included. Commits come from note_history.",
+      inputSchema: {
+        ref: z.string().describe("Note path, title, or alias"),
+        commit: z
+          .string()
+          .optional()
+          .describe("A commit hash from note_history: show what it changed"),
+        since: z
+          .string()
+          .optional()
+          .describe("A commit hash from note_history: show what changed after it, up to now"),
+      },
+    },
+    async ({ ref, commit, since }) =>
+      fresh(() => {
+        const result = noteDiff(vault, ref, { commit, since });
+        const v = result.version;
+        const head =
+          result.mode === "since"
+            ? `Changes to ${result.note.path} since ${versionLine(v)}`
+            : `Change to ${result.note.path} in ${versionLine(v)}`;
+        const body = result.diff.trim() === "" ? "(no differences)" : result.diff;
+        const cut = result.truncated ? "\n… (diff cut to fit)" : "";
+        return text(`${head}\n\n${body}${cut}`);
+      }),
+  );
+
+  tool(
+    "revert_note",
+    {
+      title: "Revert a note",
+      annotations: CHANGES,
+      description:
+        "Put a note back exactly as it was right after a commit from note_history (frontmatter included). It is saved as a new commit, so a revert can itself be reverted; history is never rewritten. To undo one bad change, revert to the commit listed just below it. Refused while the note has edits that were never committed.",
+      inputSchema: {
+        ref: z.string().describe("Note path, title, or alias"),
+        to: z.string().describe("A commit hash from note_history: the version to restore"),
+      },
+    },
+    async ({ ref, to }) =>
+      fresh(() => {
+        const result = vault.revertNote(ref, to);
+        const unsaved = result.committed
+          ? ""
+          : " (not committed: git.autoCommit is off or the commit failed)";
+        return text(`Reverted ${result.note.path} to ${versionLine(result.version)}${unsaved}`);
+      }),
+  );
+
+  tool(
     "vault_health",
     {
       title: "Vault health check",
