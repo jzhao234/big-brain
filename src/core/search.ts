@@ -14,8 +14,11 @@ export function localDay(date: string): [number, number] {
   if (!m || start.getFullYear() !== y || start.getMonth() !== mo - 1 || start.getDate() !== d) {
     throw new Error(`Not a date: ${date} (use YYYY-MM-DD)`);
   }
-  const end = new Date(start);
-  end.setDate(end.getDate() + 1);
+  // The next day's midnight on its own: a day can start at 01:00 when the
+  // clocks change at midnight, and "start + 1 day" would keep that hour.
+  const end = new Date(0);
+  end.setFullYear(y, mo - 1, d + 1);
+  end.setHours(0, 0, 0, 0);
   return [start.getTime(), end.getTime()];
 }
 

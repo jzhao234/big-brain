@@ -72,8 +72,11 @@ export function embeddingsAddOnInstalled(): boolean {
   try {
     import.meta.resolve(ADDON);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    // Only "not found" means missing. Anything else (a malformed
+    // package.json) is an install that is there but broken: let the import
+    // fail and say why.
+    return (err as { code?: unknown }).code !== "ERR_MODULE_NOT_FOUND";
   }
 }
 
@@ -112,6 +115,11 @@ export async function createEmbeddingProvider(
   }
   // Stable model cache that survives reinstalls of big-brain itself.
   transformers.env.cacheDir = path.join(os.homedir(), ".cache", "big-brain", "models");
+  if (!fs.existsSync(path.join(transformers.env.cacheDir, config.model))) {
+    warnOnce(
+      `downloading the semantic search model ${config.model} (one time; ~23 MB for the default)`,
+    );
+  }
   const extractor = await transformers.pipeline("feature-extraction", config.model, {
     dtype: "q8",
   });

@@ -28,6 +28,7 @@ import { getDailyNote, logToDaily } from "../core/daily.js";
 import { runDoctor } from "../core/doctor.js";
 import {
   ADDON_MISSING,
+  buildNotice,
   createEmbeddingProvider,
   embeddingsAddOnInstalled,
   hybridSearch,
@@ -287,7 +288,7 @@ program
         rmSync(file, { force: true });
       }
       const index = new SemanticIndex(vault.dir, provider.id);
-      const embedded = await index.ensure(vault.notes(true), provider);
+      const embedded = await index.ensure(vault.notes(true), provider, buildNotice);
       const s = index.status();
       console.log(
         pc.green(

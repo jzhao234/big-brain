@@ -20,6 +20,7 @@ import {
 } from "../src/core/embeddings.js";
 import { relatedNotes } from "../src/core/related.js";
 import { initVault } from "../src/core/scaffold.js";
+import { localDay } from "../src/core/search.js";
 import { Vault } from "../src/core/vault.js";
 import { buildServer } from "../src/mcp/server.js";
 
@@ -576,6 +577,21 @@ describe("search by when a note changed", () => {
     expect(titles(vault.search("quarterly", { since: "0001-01-01", until: "0099-12-31" }))).toEqual(
       [],
     );
+  });
+
+  it("ends a day at the next midnight even when the clocks change at midnight", () => {
+    const tz = process.env.TZ;
+    // Sao Paulo's clocks went from 00:00 to 01:00 on 2018-11-04.
+    process.env.TZ = "America/Sao_Paulo";
+    try {
+      const [start, end] = localDay("2018-11-04");
+      expect(new Date(start).getHours()).toBe(1);
+      expect(end).toBe(new Date(2018, 10, 5).getTime());
+      expect(new Date(end).getHours()).toBe(0);
+    } finally {
+      if (tz === undefined) delete process.env.TZ;
+      else process.env.TZ = tz;
+    }
   });
 
   it("takes since and until over MCP, and refuses another date format", async () => {
