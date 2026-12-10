@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runDoctor } from "../src/core/doctor.js";
+import { runDoctor, runDoctorAsync } from "../src/core/doctor.js";
 import { createProject } from "../src/core/projects.js";
 import { initVault } from "../src/core/scaffold.js";
 import { Vault } from "../src/core/vault.js";
@@ -240,6 +240,22 @@ describe("stale-summary", () => {
           'Summary last changed 2026-01-05, and 1 Log entry was added after it (latest: "2026-01-07: shipped v1"). Session context shows the Summary: update it, or refresh its as-of date if it still holds',
       },
     ]);
+  });
+
+  it("gives the same findings without blocking, from runDoctorAsync", async () => {
+    vault.appendToNote("Proj", "- 2026-01-07: shipped v1", "Log");
+    commit("2026-01-07T12:00:00");
+    vault.refresh();
+    // A callback queued now runs before the result only if the blames
+    // really waited on git instead of holding the event loop.
+    let other = false;
+    setImmediate(() => {
+      other = true;
+    });
+    const found = await runDoctorAsync(vault);
+    expect(other).toBe(true);
+    expect(found).toEqual(runDoctor(vault));
+    expect(found.some((f) => f.rule === "stale-summary")).toBe(true);
   });
 
   it("clears once the Summary changes", () => {

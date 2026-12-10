@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { GitConfig } from "./types.js";
@@ -103,9 +103,17 @@ function chunks<T>(items: T[]): T[][] {
 
 export function hasChanges(vaultDir: string, paths: string[]): boolean {
   try {
+    // --no-optional-locks: a status check never rewrites the index, so
+    // looking at a note (its history, vault health) writes nothing.
     return chunks(paths).some(
       (part) =>
-        git(vaultDir, ["status", "--porcelain", "--", ...literalPathspecs(part)]).trim() !== "",
+        git(vaultDir, [
+          "--no-optional-locks",
+          "status",
+          "--porcelain",
+          "--",
+          ...literalPathspecs(part),
+        ]).trim() !== "",
     );
   } catch {
     return false;
@@ -242,7 +250,15 @@ export function uncommittedFiles(vaultDir: string): string[] {
   let out: string;
   try {
     if (!isGitRepo(vaultDir)) return [];
-    out = git(vaultDir, ["status", "--porcelain", "-z", "--untracked-files=all", "--", "."]);
+    out = git(vaultDir, [
+      "--no-optional-locks",
+      "status",
+      "--porcelain",
+      "-z",
+      "--untracked-files=all",
+      "--",
+      ".",
+    ]);
   } catch {
     return [];
   }
@@ -265,12 +281,41 @@ export function uncommittedFiles(vaultDir: string): string[] {
  * fails.
  */
 export function lineChangeTimes(vaultDir: string, relPath: string): number[] | undefined {
-  let out: string;
   try {
-    out = git(vaultDir, ["blame", "--porcelain", "--", relPath]);
+    return parseBlame(git(vaultDir, BLAME_ARGS(relPath)));
   } catch {
     return undefined;
   }
+}
+
+// blame takes a plain path after --, not a pathspec.
+const BLAME_ARGS = (relPath: string) => ["blame", "--porcelain", "--", relPath];
+
+/**
+ * lineChangeTimes without blocking: a server can answer other requests
+ * while git dates every line of a note.
+ */
+export function lineChangeTimesAsync(
+  vaultDir: string,
+  relPath: string,
+): Promise<number[] | undefined> {
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      BLAME_ARGS(relPath),
+      {
+        cwd: vaultDir,
+        encoding: "utf8",
+        timeout: LOCAL_GIT_TIMEOUT_MS,
+        maxBuffer: 64 * 1024 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      },
+      (err, stdout) => resolve(err ? undefined : parseBlame(stdout)),
+    );
+  });
+}
+
+function parseBlame(out: string): number[] {
   // Porcelain output: a `<sha> <orig-line> <final-line>` header per line, the
   // commit's details (including committer-time) the first time each sha
   // appears, then the line's content prefixed with a tab.

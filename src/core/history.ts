@@ -53,8 +53,10 @@ function requireGit(vault: Vault): void {
   }
 }
 
-function found(vault: Vault, ref: string): Note {
+/** The note a reference names, or the note itself when the caller already has it. */
+function found(vault: Vault, ref: string | Note): Note {
   vault.refresh();
+  if (typeof ref !== "string") return ref;
   const note = vault.get(ref);
   if (!note) throw new Error(`Note not found: ${ref}`);
   return note;
@@ -138,7 +140,57 @@ function versions(vault: Vault, note: Note, limit: number): Located[] {
       ...(change === "R" ? { previousPath: inVault(first), previousRepoPath: first } : {}),
     });
   }
+  hideForeignMessages(vault, result, visible);
   return result;
+}
+
+const HIDDEN_MESSAGE =
+  "(message hidden: this commit also changed files outside this connection's folders)";
+
+/**
+ * In a scoped vault, a commit message can name what the scope doesn't cover
+ * ("move private/Deal.md to notes/Release.md"). A message is kept only when
+ * every file its commit changed is inside the scope.
+ */
+function hideForeignMessages(
+  vault: Vault,
+  list: Located[],
+  visible: (repoPath: string) => boolean,
+): void {
+  if (vault.include === undefined || list.length === 0) return;
+  const commits = [...new Set(list.map((v) => v.commit))];
+  let out = "";
+  try {
+    out = readGit(vault.dir, [
+      "log",
+      "--no-walk=unsorted",
+      "-z",
+      // Both sides of a move, not only where the file went.
+      "--no-renames",
+      "--diff-merges=first-parent",
+      `--format=${RECORD}%H`,
+      "--name-only",
+      ...commits,
+    ]);
+  } catch {
+    // Can't tell which files they changed: hide them all.
+  }
+  // Each commit, in the order given: a header token, then its paths (the
+  // first led by a newline). A header is only ever the next commit expected.
+  const foreign = new Set<string>();
+  let current: string | undefined;
+  let next = 0;
+  for (const token of out.split("\0")) {
+    if (next < commits.length && token === `${RECORD}${commits[next]}`) {
+      current = commits[next++];
+      continue;
+    }
+    const repoPath = token.replace(/^\n/, "");
+    if (current !== undefined && repoPath !== "" && !visible(repoPath)) foreign.add(current);
+  }
+  for (const v of list) {
+    if (next < commits.length || foreign.has(v.commit)) v.message = HIDDEN_MESSAGE;
+  }
 }
 
 function publicVersion(v: Located): NoteVersion {
@@ -154,7 +206,11 @@ export interface NoteHistory {
 }
 
 /** A note's commits, newest first. */
-export function noteHistory(vault: Vault, ref: string, limit = DEFAULT_HISTORY): NoteHistory {
+export function noteHistory(
+  vault: Vault,
+  ref: string | Note,
+  limit = DEFAULT_HISTORY,
+): NoteHistory {
   const note = found(vault, ref);
   const list = versions(vault, note, Math.min(Math.max(1, Math.floor(limit)), MAX_HISTORY));
   return {
@@ -228,7 +284,7 @@ export interface NoteDiff {
  */
 export function noteDiff(
   vault: Vault,
-  ref: string,
+  ref: string | Note,
   opts: { commit?: string; since?: string } = {},
 ): NoteDiff {
   if (opts.commit !== undefined && opts.since !== undefined) {

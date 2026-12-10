@@ -578,3 +578,67 @@ describe("agent names", () => {
     expect(agentFromUserAgent(undefined)).toBeUndefined();
   });
 });
+
+describe("history in a scoped vault, and read-only git", () => {
+  const id = ["-c", "user.name=T", "-c", "user.email=t@x"];
+  const commitAll = (message: string) => {
+    git(["add", "-A"], dir);
+    git([...id, "commit", "-q", "-m", message], dir);
+  };
+
+  it("hides a commit message when its commit also changed files outside the scope", () => {
+    makeVault();
+    fs.mkdirSync(path.join(dir, "notes"));
+    fs.mkdirSync(path.join(dir, "private"));
+    fs.writeFileSync(path.join(dir, "notes/Release.md"), "# Release\n\none\n");
+    commitAll("start release");
+    fs.writeFileSync(path.join(dir, "notes/Release.md"), "# Release\n\ntwo\n");
+    fs.writeFileSync(path.join(dir, "private/Deal.md"), "# Deal\n");
+    commitAll("release notes for the Acme deal in private/Deal.md");
+    fs.writeFileSync(path.join(dir, "notes/Release.md"), "# Release\n\nthree\n");
+    commitAll("tidy release");
+    const scoped = new Vault(dir, { include: ["notes"], scope: "public" });
+    const messages = noteHistory(scoped, "notes/Release.md").versions.map((v) => v.message);
+    expect(messages).toEqual([
+      "tidy release",
+      "(message hidden: this commit also changed files outside this connection's folders)",
+      "start release",
+    ]);
+    const middle = git(["rev-parse", "HEAD~1"], dir).trim();
+    expect(JSON.stringify(noteDiff(scoped, "notes/Release.md", { commit: middle }))).not.toMatch(
+      /Acme/,
+    );
+    // The whole vault sees every message.
+    expect(noteHistory(new Vault(dir), "notes/Release.md").versions[1]!.message).toMatch(/Acme/);
+  });
+
+  it("hides the message of a move in from outside the scope", () => {
+    makeVault();
+    fs.mkdirSync(path.join(dir, "private"));
+    fs.writeFileSync(path.join(dir, "private/Acquisition target.md"), "# Plan\n\nbody\n");
+    commitAll("add plan");
+    fs.mkdirSync(path.join(dir, "notes"));
+    git(["mv", "private/Acquisition target.md", "notes/Plan.md"], dir);
+    commitAll("rename Acquisition target to Plan");
+    const scoped = new Vault(dir, { include: ["notes"] });
+    const [moved] = noteHistory(scoped, "notes/Plan.md").versions;
+    expect(moved!.change).toBe("A");
+    expect(moved!.previousPath).toBeUndefined();
+    expect(moved!.message).toMatch(/^\(message hidden/);
+  });
+
+  it("looks at history without rewriting git's index", () => {
+    const vault = makeVault();
+    vault.createNote({ title: "Plan", folder: "notes", body: "one" });
+    const index = path.join(repo, ".git", "index");
+    // A new timestamp on a committed, unchanged file: git status would
+    // refresh the index and write it back.
+    const later = new Date(Date.now() + 60_000);
+    fs.utimesSync(path.join(dir, "notes/Plan.md"), later, later);
+    const before = fs.readFileSync(index);
+    const beforeStat = fs.statSync(index);
+    expect(noteHistory(vault, "notes/Plan.md").uncommitted).toBe(false);
+    expect(fs.readFileSync(index).equals(before)).toBe(true);
+    expect(fs.statSync(index).mtimeMs).toBe(beforeStat.mtimeMs);
+  });
+});

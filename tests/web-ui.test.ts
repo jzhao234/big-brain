@@ -299,6 +299,24 @@ describe("history and health in the web UI", () => {
     expect(other.status).toBe(400);
   });
 
+  it("gives a note's own history, never a note whose path differs only by spaces", async () => {
+    gitVault();
+    write(" notes/Beta.md", "# Spaced Beta\n");
+    execFileSync("git", ["add", "-A"], { cwd: dir });
+    execFileSync(
+      "git",
+      ["-c", "user.name=O", "-c", "user.email=o@x", "commit", "-q", "-m", "spaced beta"],
+      { cwd: dir },
+    );
+    const base = await listen(createLocalUiApp(vault));
+    const spaced = JSON.parse(
+      (await get(base, `/api/history?path=${encodeURIComponent(" notes/Beta.md")}`)).body,
+    ) as { versions: { message: string; path: string }[] };
+    expect(spaced.versions.map((v) => [v.path, v.message])).toEqual([
+      [" notes/Beta.md", "spaced beta"],
+    ]);
+  });
+
   it("says when the vault isn't in git rather than failing", async () => {
     const base = await listen(createLocalUiApp(vault));
     const res = await get(base, `/api/history?path=${encodeURIComponent("notes/Beta.md")}`);
@@ -313,9 +331,16 @@ describe("history and health in the web UI", () => {
     expect(res.headers["cache-control"]).toBe("no-store");
     const health = JSON.parse(res.body) as {
       total: number;
+      counts: Record<string, number>;
       findings: { rule: string; path?: string; severity: string }[];
     };
     expect(health.total).toBe(health.findings.length);
+    // Counted over every finding, not only those sent.
+    for (const severity of ["error", "warning", "info"]) {
+      expect(health.counts[severity]).toBe(
+        health.findings.filter((f) => f.severity === severity).length,
+      );
+    }
     // projects/Alpha.md links to [[Ghost]], which doesn't exist.
     expect(
       health.findings.some((f) => f.rule === "broken-link" && f.path === "projects/Alpha.md"),

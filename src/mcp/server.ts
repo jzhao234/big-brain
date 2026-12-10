@@ -2,7 +2,7 @@ import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getDailyNote, logToDaily } from "../core/daily.js";
-import { runDoctor } from "../core/doctor.js";
+import { runDoctorAsync } from "../core/doctor.js";
 import { hybridSearch } from "../core/embeddings.js";
 import { commitAs } from "../core/git.js";
 import { DEFAULT_HISTORY, noteDiff, noteHistory, versionLine } from "../core/history.js";
@@ -787,8 +787,9 @@ export function buildServer(vault: Vault, options: ServerOptions = {}): McpServe
       inputSchema: {},
     },
     async () =>
-      fresh(() => {
-        const findings = runDoctor(vault);
+      fresh(async () => {
+        // Its git blames run without blocking the server's other requests.
+        const findings = await runDoctorAsync(vault);
         if (findings.length === 0) return text("Vault is healthy — no findings.");
         return json(findings);
       }),

@@ -3,11 +3,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { localhostHostValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
 import express, { type NextFunction, type Request, type Response, type Router } from "express";
-import { runDoctor } from "../core/doctor.js";
+import { runDoctorAsync } from "../core/doctor.js";
 import { isGitRepo } from "../core/git.js";
 import { buildGraph, noteView } from "../core/graph.js";
 import { noteDiff, noteHistory } from "../core/history.js";
-import type { Note } from "../core/types.js";
+import type { DoctorFinding, Note } from "../core/types.js";
 import type { Vault } from "../core/vault.js";
 
 /**
@@ -130,7 +130,9 @@ export function webUiRouter(vault: Vault, root = webRoot()): Router {
       return;
     }
     try {
-      const history = noteHistory(vault, note.path, HISTORY_LIMIT);
+      // The note itself, not its path again: a lookup by name trims spaces
+      // and could land on another note.
+      const history = noteHistory(vault, note, HISTORY_LIMIT);
       res.json({
         git: true,
         uncommitted: history.uncommitted,
@@ -152,7 +154,7 @@ export function webUiRouter(vault: Vault, root = webRoot()): Router {
     const note = exactNote(req, res);
     if (!note) return;
     try {
-      const diff = noteDiff(vault, note.path, { commit });
+      const diff = noteDiff(vault, note, { commit });
       res.json({
         commit: diff.version.commit,
         diff: diff.diff,
@@ -165,10 +167,21 @@ export function webUiRouter(vault: Vault, root = webRoot()): Router {
   });
 
   // The vault's own checks, as `big-brain doctor` runs them.
-  router.get("/api/health", (_req: Request, res: Response) => {
-    vault.refresh();
-    const findings = runDoctor(vault);
-    res.json({ total: findings.length, findings: findings.slice(0, HEALTH_LIMIT) });
+  // The vault checks, worst first. They take a second or more on a large
+  // vault: their git blames run without blocking other requests, and
+  // requests that arrive while a run is going share it.
+  let healthRun: Promise<DoctorFinding[]> | undefined;
+  router.get("/api/health", async (_req: Request, res: Response) => {
+    healthRun ??= (async () => {
+      vault.refresh();
+      return runDoctorAsync(vault);
+    })().finally(() => {
+      healthRun = undefined;
+    });
+    const findings = await healthRun;
+    const counts = { error: 0, warning: 0, info: 0 };
+    for (const f of findings) counts[f.severity]++;
+    res.json({ total: findings.length, counts, findings: findings.slice(0, HEALTH_LIMIT) });
   });
 
   router.get("/api/search", (req: Request, res: Response) => {
