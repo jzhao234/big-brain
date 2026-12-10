@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { parseFrontmatter } from "./frontmatter.js";
 import type { Note } from "./types.js";
 import { isCalendarDate, nowStamp, todayISO } from "./util.js";
@@ -37,6 +38,52 @@ export function templateParts(rendered: string): {
   }
 }
 
+/**
+ * Render a note template into frontmatter and body. Placeholders become plain
+ * tokens before the YAML is parsed and the values go back into the parsed
+ * strings, so a title with quotes, a colon or a `#` can't break the YAML (and
+ * silently drop the template's metadata) or change what it means.
+ */
+export function renderTemplateParts(
+  tpl: string,
+  vars: Record<string, string>,
+): { frontmatter: Record<string, unknown>; body: string } {
+  const nonce = randomUUID().replaceAll("-", "");
+  const values = new Map<string, string>();
+  const tokenized = tpl.replace(/\{\{\s*(\w+)\s*\}\}/g, (m, key: string) => {
+    const value = vars[key];
+    if (value === undefined) return m;
+    const token = `bbtpl${nonce}n${values.size}e`;
+    values.set(token, value);
+    return token;
+  });
+  const fill = (text: string): string =>
+    values.size === 0
+      ? text
+      : text.replace(new RegExp(`bbtpl${nonce}n\\d+e`, "g"), (t) => values.get(t) ?? t);
+  // YAML anchors can share a value or make it refer to itself; fill each
+  // object once and keep those references, as js-yaml wrote them.
+  const filled = new Map<object, unknown>();
+  const deepFill = (v: unknown): unknown => {
+    if (typeof v === "string") return fill(v);
+    if (!v || typeof v !== "object") return v;
+    const done = filled.get(v);
+    if (done !== undefined) return done;
+    if (Array.isArray(v)) {
+      const out: unknown[] = [];
+      filled.set(v, out);
+      for (const item of v) out.push(deepFill(item));
+      return out;
+    }
+    const out: Record<string, unknown> = {};
+    filled.set(v, out);
+    for (const [k, x] of Object.entries(v)) out[fill(k)] = deepFill(x);
+    return out;
+  };
+  const { frontmatter, body } = templateParts(tokenized);
+  return { frontmatter: deepFill(frontmatter) as Record<string, unknown>, body: fill(body) };
+}
+
 /** Get (or create) the daily note for a date (default today). */
 export function getDailyNote(vault: Vault, date?: string): Note {
   const day = date ?? todayISO();
@@ -45,11 +92,17 @@ export function getDailyNote(vault: Vault, date?: string): Note {
   }
   const folder = vault.config.folders.daily;
   const rel = folder === "" ? `${day}.md` : `${folder}/${day}.md`;
-  const existing = vault.get(rel);
+  // Exact path only: `get` falls back to note names, which would hand back an
+  // unrelated note called `2026-12-09` from another folder.
+  const atPath = (): Note | undefined => {
+    const note = vault.get(rel);
+    return note?.path === rel ? note : undefined;
+  };
+  const existing = atPath();
   if (existing) return existing;
   const tpl = vault.template("daily");
   const { frontmatter, body } = tpl
-    ? templateParts(renderTemplate(tpl, { date: day, title: day }))
+    ? renderTemplateParts(tpl, { date: day, title: day })
     : { frontmatter: {}, body: DAILY_TEMPLATE };
   try {
     return vault.createNote({
@@ -62,7 +115,7 @@ export function getDailyNote(vault: Vault, date?: string): Note {
   } catch (error) {
     // Another process may have created this day's note after our initial read.
     vault.refresh();
-    const raced = vault.get(rel);
+    const raced = atPath();
     if (raced) return raced;
     throw error;
   }

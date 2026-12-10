@@ -150,6 +150,38 @@ function requireCloudflareAccess(access: CloudflareAccessOptions) {
 }
 
 /** Normalize configured origins so `https://Brain.example.com:443/` matches the browser's form. */
+/**
+ * Reduce --allowed-hosts entries to the form the SDK compares against: the
+ * lowercased hostname without a port, IPv6 in brackets (what
+ * `new URL("http://" + Host).hostname` yields for the request's Host header).
+ */
+function normalizeHosts(hosts: string[]): string[] {
+  return [
+    ...new Set(
+      hosts
+        .map((host) => host.trim())
+        .filter(Boolean)
+        .map((host) => {
+          const candidate =
+            host.includes(":") &&
+            !host.startsWith("[") &&
+            host.indexOf(":") !== host.lastIndexOf(":")
+              ? `[${host}]`
+              : host;
+          try {
+            const url = new URL(`http://${candidate}`);
+            if (url.pathname !== "/" || url.search || url.username) throw new Error();
+            return url.hostname;
+          } catch {
+            throw new Error(
+              `Invalid allowed host (want a hostname such as brain.example.com): ${host}`,
+            );
+          }
+        }),
+    ),
+  ];
+}
+
 function normalizeOrigins(origins: string[]): Set<string> {
   return new Set(
     origins.map((origin) => {
@@ -202,20 +234,25 @@ function originValidation(allowed: Set<string>) {
   };
 }
 
-/** Map body-parser failures to JSON-RPC errors instead of Express's HTML page. */
-function bodyErrorHandler(limit: number) {
-  return (err: unknown, _req: Request, res: Response, next: NextFunction): void => {
-    const type = err && typeof err === "object" && "type" in err ? String(err.type) : undefined;
-    if (res.headersSent) {
-      next(err);
-    } else if (type === "entity.too.large") {
-      jsonRpcError(res, 413, -32600, `Request body exceeds ${limit} bytes`);
-    } else if (type === "entity.parse.failed") {
-      jsonRpcError(res, 400, -32700, "Parse error");
-    } else {
-      next(err);
-    }
-  };
+function errorStatus(err: unknown): number {
+  const status =
+    err && typeof err === "object" && "status" in err ? Number(err.status) : Number.NaN;
+  return Number.isInteger(status) ? status : 400;
+}
+
+/** Answer a body-parser failure as a JSON-RPC error, never Express's HTML page. */
+function bodyError(err: unknown, res: Response, limit: number): void {
+  const type = err && typeof err === "object" && "type" in err ? String(err.type) : undefined;
+  if (type === "entity.too.large") {
+    jsonRpcError(res, 413, -32600, `Request body exceeds ${limit} bytes`);
+  } else if (type === "entity.parse.failed") {
+    jsonRpcError(res, 400, -32700, "Parse error");
+  } else {
+    // Unsupported charset or encoding, a corrupt gzip stream, a length
+    // mismatch: all problems with the client's request.
+    const status = errorStatus(err);
+    jsonRpcError(res, status >= 400 && status < 500 ? status : 400, -32600, "Invalid request body");
+  }
 }
 
 /** Build an authenticated, stateless Streamable HTTP MCP application. */
@@ -227,17 +264,27 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
   if (!cloudflareAccess && token.length < 32) {
     throw new Error("BIG_BRAIN_MCP_TOKEN must be at least 32 characters for the remote MCP server");
   }
+  // A bearer header is split on spaces, so a token with whitespace (often a
+  // trailing newline from a secret file) could never match.
+  if (/\s/.test(token)) {
+    throw new Error("BIG_BRAIN_MCP_TOKEN must not contain spaces or line breaks");
+  }
   const requireAuth = cloudflareAccess
     ? requireCloudflareAccess(cloudflareAccess)
     : requireBearerAuth({ verifier: new StaticTokenVerifier(token) });
   const host = options.host ?? "127.0.0.1";
   const allowedOrigins = normalizeOrigins(options.allowedOrigins ?? []);
+  const allowedHosts = normalizeHosts(options.allowedHosts ?? []);
   const maxBodyBytes = options.maxBodyBytes ?? MAX_BODY_BYTES;
 
   const app = express();
+  // Liveness carries no vault data, so it answers before Host validation: a
+  // local probe (curl 127.0.0.1:3333/health) works when --allowed-hosts names
+  // only the public hostname.
+  app.get("/health", (_req: Request, res: Response) => res.json({ status: "ok" }));
   // Host validation (DNS-rebinding protection) mirrors the SDK's createMcpExpressApp.
-  if (options.allowedHosts) {
-    app.use(hostHeaderValidation(options.allowedHosts));
+  if (allowedHosts.length > 0) {
+    app.use(hostHeaderValidation(allowedHosts));
   } else if (LOCALHOST_BINDS.includes(host)) {
     app.use(localhostHostValidation());
   } else {
@@ -246,13 +293,19 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
     );
   }
 
-  app.get("/health", (_req: Request, res: Response) => res.json({ status: "ok" }));
-
   // Order matters: reject foreign origins and missing/invalid tokens before
   // spending any work parsing an attacker-supplied body.
   app.use("/mcp", originValidation(allowedOrigins));
   app.use("/mcp", requireAuth);
-  app.use("/mcp", express.json({ limit: maxBodyBytes }));
+  // Errors from reading or parsing the body (too large, bad JSON, an
+  // unsupported charset, a corrupt gzip stream) are all answered here.
+  const parseJson = express.json({ limit: maxBodyBytes });
+  app.use("/mcp", (req: Request, res: Response, next: NextFunction) =>
+    parseJson(req, res, (err?: unknown) => {
+      if (err) bodyError(err, res, maxBodyBytes);
+      else next();
+    }),
+  );
 
   app.post("/mcp", async (req: Request, res: Response) => {
     const server = buildServer(vault);
@@ -278,8 +331,6 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
     jsonRpcError(res, 405, -32000, "Method not allowed");
   app.get("/mcp", methodNotAllowed);
   app.delete("/mcp", methodNotAllowed);
-
-  app.use(bodyErrorHandler(maxBodyBytes));
 
   return app;
 }

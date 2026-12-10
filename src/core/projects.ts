@@ -1,4 +1,4 @@
-import { renderTemplate, templateParts } from "./daily.js";
+import { renderTemplateParts } from "./daily.js";
 import { compareTasks } from "./tasks.js";
 import type { Note, ProjectStatus, TaskItem } from "./types.js";
 import { asStringArray, isCalendarDate, todayISO, uniq } from "./util.js";
@@ -82,7 +82,7 @@ export function createProject(vault: Vault, input: CreateProjectInput): Note {
   const tpl = vault.template("project");
   const goal = input.goal?.trim() ?? "";
   const { frontmatter, body } = tpl
-    ? templateParts(renderTemplate(tpl, { goal, title: input.title, date: todayISO() }))
+    ? renderTemplateParts(tpl, { goal, title: input.title, date: todayISO() })
     : { frontmatter: {}, body: `## Goal\n\n${goal}\n\n## Tasks\n\n## Notes\n\n## Log\n` };
   // The project's own name and fields win over template defaults.
   const { tags: templateTags, title: _title, ...templateFields } = frontmatter;

@@ -4,8 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { noteMatchesFilters } from "./search.js";
 import type { EmbeddingsConfig, Note, SearchOptions, SearchResult } from "./types.js";
-import type { Vault } from "./vault.js";
-import { atomicWriteFile, withNoteLock } from "./write.js";
+import { type Vault, warnOnce } from "./vault.js";
+import { assertInside, atomicWriteFile, withNoteLock } from "./write.js";
 
 /**
  * Optional local semantic layer for hybrid search.
@@ -319,6 +319,8 @@ export class SemanticIndex {
 
   /** Merge this pass's vectors into the latest file under a lock, then replace it atomically. */
   private save(embedded: Record<string, NoteVectors>): void {
+    // The cache folder can be a symlink; never write the index outside the vault.
+    assertInside(this.vaultDir, this.file);
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     withNoteLock(this.vaultDir, INDEX_LOCK_KEY, () => {
       const latest = this.read();
@@ -406,7 +408,9 @@ export interface HybridDeps {
 /**
  * Hybrid search over a vault. With embeddings disabled this is exactly the
  * lexical search; with them enabled, lexical and semantic rankings are fused
- * with RRF and filters apply to both.
+ * with RRF and filters apply to both. When the semantic side fails (add-on
+ * not installed, model download failed), it warns once on stderr and returns
+ * the lexical results, so an optional layer never takes search down.
  */
 export async function hybridSearch(
   vault: Vault,
@@ -420,17 +424,23 @@ export async function hybridSearch(
   const pool = Math.max(limit * 3, 30);
   const lexical = vault.search(query, { ...opts, limit: pool });
 
-  const provider = deps.provider ?? (await createEmbeddingProvider(vault.config.embeddings));
-  const index = new SemanticIndex(vault.dir, provider.id);
   const notes = vault.notes(true);
-  if (!deps.skipEnsure) await index.ensure(notes, provider);
-
-  const [queryVector] = await provider.embed([query]);
   const byPath = new Map(notes.map((n) => [n.path, n]));
-  const semantic = index.query(queryVector!, pool, (p) => {
-    const note = byPath.get(p);
-    return note !== undefined && noteMatchesFilters(note, opts);
-  });
+  let semantic: { path: string; score: number }[];
+  try {
+    const provider = deps.provider ?? (await createEmbeddingProvider(vault.config.embeddings));
+    const index = new SemanticIndex(vault.dir, provider.id);
+    if (!deps.skipEnsure) await index.ensure(notes, provider);
+    const [queryVector] = await provider.embed([query]);
+    semantic = index.query(queryVector!, pool, (p) => {
+      const note = byPath.get(p);
+      return note !== undefined && noteMatchesFilters(note, opts);
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    warnOnce(`semantic search unavailable, using full-text results only: ${reason}`);
+    return lexical.slice(0, limit);
+  }
 
   const fused = rrfFuse([lexical.map((r) => r.path), semantic.map((s) => s.path)]);
   const lexicalByPath = new Map(lexical.map((r) => [r.path, r]));

@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import fs from "node:fs";
-import { type AddressInfo, createServer, type Server } from "node:http";
+import { type AddressInfo, createServer, request, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -59,6 +59,42 @@ function post(
     method: "POST",
     headers,
     body: opts.body ?? JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+  });
+}
+
+/** GET or POST with an explicit Host header (fetch may not let a test set Host). */
+function rawRequest(
+  endpoint: URL,
+  opts: {
+    method?: string;
+    path?: string;
+    host: string;
+    headers?: Record<string, string>;
+    body?: string;
+  },
+): Promise<{ status: number; type: string; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        hostname: endpoint.hostname,
+        port: endpoint.port,
+        path: opts.path ?? endpoint.pathname,
+        method: opts.method ?? "GET",
+        headers: { host: opts.host, ...opts.headers },
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          body += chunk;
+        });
+        res.on("end", () =>
+          resolve({ status: res.statusCode ?? 0, type: String(res.headers["content-type"]), body }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.end(opts.body);
   });
 }
 
@@ -134,6 +170,109 @@ describe("remote MCP server", () => {
     });
 
     expect(response.status).toBe(403);
+  });
+
+  it("answers a local /health probe when the Host allowlist names only the public hostname", async () => {
+    const endpoint = await startServer(testToken, { allowedHosts: ["brain.example.com"] });
+    const health = await rawRequest(endpoint, { path: "/health", host: endpoint.host });
+    expect(health.status).toBe(200);
+    expect(JSON.parse(health.body)).toEqual({ status: "ok" });
+    // The vault itself stays behind Host validation.
+    const mcp = await rawRequest(endpoint, { method: "POST", host: endpoint.host });
+    expect(mcp.status).toBe(403);
+  });
+
+  it("matches allowed hosts given in any case, with a port, or as bare IPv6", async () => {
+    const endpoint = await startServer(testToken, {
+      allowedHosts: ["Brain.Example.com:8443", "::1"],
+    });
+    const headers = {
+      accept: "application/json, text/event-stream",
+      authorization: `Bearer ${testToken}`,
+      "content-type": "application/json",
+    };
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+    for (const host of ["brain.example.com", "BRAIN.example.com:443", "[::1]:3333"]) {
+      const response = await rawRequest(endpoint, { method: "POST", host, headers, body });
+      expect(response.status, host).toBe(200);
+    }
+    const other = await rawRequest(endpoint, {
+      method: "POST",
+      host: "evil.example.com",
+      headers,
+      body,
+    });
+    expect(other.status).toBe(403);
+  });
+
+  it("treats an empty Host allowlist as unset rather than refusing every request", async () => {
+    const endpoint = await startServer(testToken, { allowedHosts: [] });
+    const response = await post(endpoint, { token: testToken });
+    expect(response.status).toBe(200);
+  });
+
+  it("refuses a malformed allowed host at startup", () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "bb-mcp-http-config-"));
+    try {
+      initVault(temp, { name: "Remote Test" });
+      expect(() =>
+        createRemoteMcpApp(new Vault(temp), {
+          token: testToken,
+          allowedHosts: ["https://brain.example.com/mcp"],
+        }),
+      ).toThrow("Invalid allowed host");
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a token with whitespace at startup, since a bearer header can never carry it", () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "bb-mcp-http-config-"));
+    try {
+      initVault(temp, { name: "Remote Test" });
+      for (const token of [`${testToken}\n`, "a passphrase that is long enough to pass"]) {
+        expect(() => createRemoteMcpApp(new Vault(temp), { token })).toThrow(
+          "spaces or line breaks",
+        );
+      }
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("answers an unsupported body charset with a JSON-RPC error, not an HTML page", async () => {
+    const endpoint = await startServer();
+    const response = await rawRequest(endpoint, {
+      method: "POST",
+      host: endpoint.host,
+      headers: {
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${testToken}`,
+        "content-type": "application/json; charset=iso-8859-1",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    expect(response.status).toBe(415);
+    expect(response.type).toContain("application/json");
+    expect(JSON.parse(response.body)).toMatchObject({ error: { code: -32600 } });
+  });
+
+  it("answers a corrupt gzip body with a JSON-RPC error, not an HTML page", async () => {
+    const endpoint = await startServer();
+    const response = await rawRequest(endpoint, {
+      method: "POST",
+      host: endpoint.host,
+      headers: {
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${testToken}`,
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+      },
+      body: "definitely not gzip",
+    });
+    expect(response.status).toBe(400);
+    expect(response.type).toContain("application/json");
+    expect(JSON.parse(response.body)).toMatchObject({ error: { code: -32600 } });
   });
 
   it("rejects an unauthenticated oversized body with 401 before parsing it", async () => {

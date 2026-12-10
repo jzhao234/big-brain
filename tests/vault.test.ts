@@ -13,7 +13,7 @@ import { SearchIndex } from "../src/core/search.js";
 import { addTask, completeTask, listTasks, updateTask } from "../src/core/tasks.js";
 import { todayISO } from "../src/core/util.js";
 import { Vault } from "../src/core/vault.js";
-import { withNoteLock } from "../src/core/write.js";
+import { canonicalNotePath, withNoteLock } from "../src/core/write.js";
 
 let dir: string;
 let vault: Vault;
@@ -329,6 +329,26 @@ describe("projects and tasks", () => {
     expect(() => addTask(vault, { text: "one\n- [ ] two", note: "R" })).toThrow(/single line/);
     expect(() => addTask(vault, { text: "x", note: "R", due: "2026-02-30" })).toThrow(/due date/);
     expect(listTasks(vault, { project: "R" })).toHaveLength(0);
+  });
+
+  it("refuses task text that is only metadata markers, leaving the task as it was", () => {
+    createProject(vault, { title: "M" });
+    expect(() => addTask(vault, { text: "⏫ 📅 2026-01-10", note: "M" })).toThrow(/empty/);
+    const task = addTask(vault, { text: "keep this description", note: "M" });
+    expect(() => updateTask(vault, task.id, { text: "⏫" })).toThrow(/empty/);
+    expect(listTasks(vault, { project: "M" }).map((t) => t.text)).toEqual([
+      "keep this description",
+    ]);
+  });
+
+  it("refuses task text with a Unicode line or paragraph separator", () => {
+    createProject(vault, { title: "L" });
+    const task = addTask(vault, { text: "one line", note: "L" });
+    for (const sep of ["\u2028", "\u2029"]) {
+      expect(() => updateTask(vault, task.id, { text: `one${sep}two` })).toThrow(/single line/);
+      expect(() => addTask(vault, { text: `a${sep}b`, note: "L" })).toThrow(/single line/);
+    }
+    expect(listTasks(vault, { project: "L" }).map((t) => t.text)).toEqual(["one line"]);
   });
 
   it("updates a task in place: reschedule, reprioritize, reword, keep other metadata", () => {
@@ -799,6 +819,61 @@ describe("write paths stay inside a visible vault", () => {
       fs.rmSync(outside, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === "win32")(
+    "writes a note reached through a link where it really lives, touching nothing outside",
+    () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), "bb-outside-"));
+      try {
+        fs.writeFileSync(path.join(dir, "notes", "A.md"), "# A\n");
+        // A folder link leaving the vault, holding a link back to a note inside it.
+        fs.symlinkSync(outside, path.join(dir, "ext"));
+        fs.symlinkSync(path.join(dir, "notes", "A.md"), path.join(outside, "A.md"));
+        vault.refresh();
+        vault.appendToNote("ext/A.md", "appended");
+        expect(fs.readFileSync(path.join(dir, "notes", "A.md"), "utf8")).toContain("appended");
+        expect(fs.readdirSync(outside)).toEqual(["A.md"]);
+        expect(fs.lstatSync(path.join(outside, "A.md")).isSymbolicLink()).toBe(true);
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+describe("containment of moves and locks", () => {
+  it("won't archive a note entry that lives outside the vault, even if it links back in", () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "bb-outside-"));
+    try {
+      fs.writeFileSync(path.join(dir, "notes", "A.md"), "# A\n");
+      fs.symlinkSync(outside, path.join(dir, "ext"));
+      fs.symlinkSync(path.join(dir, "notes", "A.md"), path.join(outside, "A.md"));
+      vault.refresh();
+      expect(() => vault.archiveNote("ext/A.md")).toThrow(/outside the vault/);
+      expect(fs.readdirSync(outside)).toEqual(["A.md"]);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("won't create lock files through a lock folder that links outside the vault", () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "bb-outside-locks-"));
+    try {
+      fs.mkdirSync(path.join(dir, ".bigbrain"), { recursive: true });
+      fs.rmSync(path.join(dir, ".bigbrain", "locks"), { recursive: true, force: true });
+      fs.symlinkSync(outside, path.join(dir, ".bigbrain", "locks"));
+      expect(() => vault.createNote({ title: "Locked out" })).toThrow(/outside the vault/);
+      expect(fs.readdirSync(outside)).toEqual([]);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("gives one lock key to two paths of a note in a folder that doesn't exist yet", () => {
+    fs.symlinkSync(path.join(dir, "notes"), path.join(dir, "alias"));
+    expect(canonicalNotePath(dir, "alias/new/A.md")).toBe("notes/new/A.md");
+    expect(canonicalNotePath(dir, "notes/new/A.md")).toBe("notes/new/A.md");
+  });
 });
 
 describe("note locks", () => {
@@ -815,6 +890,19 @@ describe("note locks", () => {
   it("reclaims an old lock whose owner process is gone", () => {
     plantLock("notes/A.md", "999999999:dead");
     expect(withNoteLock(dir, "notes/A.md", () => "ran")).toBe("ran");
+  });
+
+  it.skipIf(process.platform === "win32")("gives two paths to one note the same lock", () => {
+    fs.writeFileSync(path.join(dir, "notes", "A.md"), "# A\n");
+    fs.symlinkSync(path.join(dir, "notes"), path.join(dir, "alias"));
+    plantLock("notes/A.md", `${process.pid}:alive`);
+    fs.utimesSync(lockFor("notes/A.md"), new Date(), new Date());
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => {
+      now += 1000;
+      return now;
+    });
+    expect(() => withNoteLock(dir, "alias/A.md", () => "ran")).toThrow(/Timed out/);
   });
 
   it("waits out an old lock whose owner is still running", () => {

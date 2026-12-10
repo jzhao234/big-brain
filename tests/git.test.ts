@@ -119,6 +119,40 @@ describe("auto-commit", () => {
     expect(git(["status", "--porcelain"])).toContain(" M BRAIN.md");
   });
 
+  it("commits the archived copy of a note that was never committed", () => {
+    enableAutoCommit();
+    fs.writeFileSync(path.join(dir, "notes", "Loose.md"), "# Loose\n\nwritten by hand\n");
+    const vault = new Vault(dir);
+
+    vault.archiveNote("Loose");
+
+    expect(committedPaths()).toEqual(["archive/notes/Loose.md"]);
+    expect(git(["status", "--porcelain"]).trim()).toBe("");
+  });
+
+  it("commits the note a symlinked note points to when written through the link", () => {
+    fs.writeFileSync(path.join(dir, "notes", "A.md"), "# A\n");
+    fs.symlinkSync("A.md", path.join(dir, "notes", "Link.md"));
+    git(["add", "-A"]);
+    git([
+      "-c",
+      "user.name=Seed",
+      "-c",
+      "user.email=s@example.com",
+      "commit",
+      "-q",
+      "-m",
+      "seed link",
+    ]);
+    enableAutoCommit();
+    const vault = new Vault(dir);
+
+    vault.appendToNote("notes/Link.md", "appended through the link");
+
+    expect(committedPaths()).toContain("notes/A.md");
+    expect(git(["status", "--porcelain"]).trim()).toBe("");
+  });
+
   it("treats touched filenames as literal git pathspecs", () => {
     const literal = path.join(dir, "notes", "[literal].md");
     const patternMatch = path.join(dir, "notes", "l.md");

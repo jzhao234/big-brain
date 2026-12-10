@@ -141,7 +141,13 @@ program
   .option("--force", "overwrite existing files")
   .action((dir: string | undefined, opts: { name?: string; force?: boolean }) => {
     try {
-      const result = initVault(dir ?? ".", opts);
+      // `--vault` is a root option, so `big-brain init --vault ~/brain` parses;
+      // honor it rather than scaffolding into the current directory.
+      const vaultOpt = program.opts<{ vault?: string }>().vault;
+      if (dir && vaultOpt && path.resolve(dir) !== path.resolve(vaultOpt)) {
+        throw new Error(`Give the vault folder once: init ${dir} or --vault ${vaultOpt}, not both`);
+      }
+      const result = initVault(dir ?? vaultOpt ?? ".", opts);
       console.log(pc.green(`Vault ready at ${result.dir}`));
       for (const f of result.written) console.log(`  ${pc.green("+")} ${f}`);
       for (const f of result.skipped) console.log(`  ${pc.dim(`= ${f} (kept existing)`)}`);
@@ -251,8 +257,12 @@ program
       const provider = await createEmbeddingProvider(vault.config.embeddings);
       if (opts.rebuild) {
         const { INDEX_DIR, INDEX_FILE } = await import("../core/embeddings.js");
+        const { assertInside } = await import("../core/write.js");
         const { rmSync } = await import("node:fs");
-        rmSync(path.join(vault.dir, INDEX_DIR, INDEX_FILE), { force: true });
+        const file = path.join(vault.dir, INDEX_DIR, INDEX_FILE);
+        // The cache folder can be a symlink; never delete outside the vault.
+        assertInside(vault.dir, file);
+        rmSync(file, { force: true });
       }
       const index = new SemanticIndex(vault.dir, provider.id);
       const embedded = await index.ensure(vault.notes(true), provider);

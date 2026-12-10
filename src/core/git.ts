@@ -1,4 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import type { GitConfig } from "./types.js";
 
 const LOCAL_GIT_TIMEOUT_MS = 10_000;
@@ -35,6 +37,20 @@ function literalPathspecs(paths: string[]): string[] {
 }
 
 /**
+ * The paths git can stage: present on disk or tracked. A note that was never
+ * committed and has just been moved (archived) is neither, and naming it
+ * would fail the whole `git add` on an unmatched pathspec.
+ */
+function stageablePaths(vaultDir: string, paths: string[]): string[] {
+  const tracked = new Set(
+    git(vaultDir, ["ls-files", "-z", "--", ...literalPathspecs(paths)])
+      .split("\0")
+      .filter(Boolean),
+  );
+  return paths.filter((p) => tracked.has(p) || fs.existsSync(path.join(vaultDir, p)));
+}
+
+/**
  * Commit (and optionally push) only the paths touched by a vault write.
  *
  * Best-effort by design: if the vault isn't a git repo, has nothing to commit,
@@ -64,7 +80,8 @@ export function autoCommit(
       identity.push("-c", `user.name=${cfg.authorName}`, "-c", `user.email=${cfg.authorEmail}`);
     }
 
-    const pathspecs = literalPathspecs(paths);
+    const pathspecs = literalPathspecs(stageablePaths(vaultDir, paths));
+    if (pathspecs.length === 0) return;
     // Retried one step at a time: once `add` has staged an archive move, the
     // source path is gone from both index and worktree, so re-running `add`
     // after a locked commit would fail on an unmatched pathspec.

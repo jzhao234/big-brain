@@ -17,8 +17,36 @@ export function errorCode(err: unknown): string | undefined {
 }
 
 function lockPath(vaultDir: string, notePath: string): string {
-  const key = createHash("sha256").update(notePath).digest("hex");
+  const key = createHash("sha256").update(canonicalNotePath(vaultDir, notePath)).digest("hex");
   return path.join(vaultDir, LOCK_DIR, `${key}.lock`);
+}
+
+/**
+ * The note's path relative to the real vault folder, with symlinks resolved,
+ * so two paths to one file (a symlinked folder inside the vault) share a
+ * lock. Falls back to the path as given when it can't be resolved.
+ */
+export function canonicalNotePath(vaultDir: string, notePath: string): string {
+  try {
+    const root = fs.realpathSync(vaultDir);
+    const abs = path.join(vaultDir, notePath);
+    // Resolve the deepest part that exists, so a note in a folder that is
+    // about to be created still gets one key however it was reached.
+    let probe = abs;
+    const rest: string[] = [];
+    while (!lexists(probe) && path.dirname(probe) !== probe) {
+      rest.unshift(path.basename(probe));
+      probe = path.dirname(probe);
+    }
+    const real = path.join(fs.realpathSync(probe), ...rest);
+    const rel = path.relative(root, real);
+    if (rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel.split(path.sep).join("/");
+    }
+  } catch {
+    // A folder that doesn't exist yet: the given path is the only name it has.
+  }
+  return notePath;
 }
 
 /** Whether the process that wrote a lock token (`pid:uuid`) still exists on this machine. */
@@ -52,6 +80,8 @@ export function withNoteLock<T>(vaultDir: string, notePath: string, fn: () => T)
   const file = lockPath(vaultDir, notePath);
   const token = `${process.pid}:${randomUUID()}`;
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  // Lock files are created and deleted: keep them inside the vault too.
+  assertInside(vaultDir, path.dirname(file));
   fs.mkdirSync(path.dirname(file), { recursive: true });
 
   for (;;) {
@@ -113,8 +143,13 @@ function lexists(p: string): boolean {
   }
 }
 
-/** Replace a file atomically using a same-directory temporary file. */
-export function atomicWriteFile(file: string, content: string): void {
+/**
+ * Replace a file atomically using a temporary file beside it. A symlinked
+ * file is written where it really lives: the link stays a link, and the
+ * temporary file never lands in a folder the link merely passes through.
+ */
+export function atomicWriteFile(linkOrFile: string, content: string): void {
+  const file = lexists(linkOrFile) ? fs.realpathSync(linkOrFile) : linkOrFile;
   const dir = path.dirname(file);
   // Short, fixed-length name: a long target filename plus a suffix could pass
   // the filesystem's 255-byte name limit.

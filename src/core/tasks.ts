@@ -61,11 +61,21 @@ export interface AddTaskInput {
   heading?: string;
 }
 
-export function formatTaskLine(input: AddTaskInput): string {
-  const text = input.text.trim();
-  if (text === "") throw new Error("Task text is empty");
+/**
+ * Task text, trimmed: one line, with words besides any 📅/⏫/🔽/✅ markers.
+ * Markers alone parse as no task at all, so writing one would lose the task.
+ */
+function checkTaskText(raw: string): string {
+  const text = raw.trim();
   // A newline would smuggle extra lines (or extra tasks) into the note.
-  if (/[\r\n]/.test(text)) throw new Error("Task text must be a single line");
+  // U+2028/U+2029 too: the task parser reads a line with `.`, which stops there.
+  if (/[\r\n\u2028\u2029]/.test(text)) throw new Error("Task text must be a single line");
+  if (text.replace(METADATA_TOKEN, "").trim() === "") throw new Error("Task text is empty");
+  return text;
+}
+
+export function formatTaskLine(input: AddTaskInput): string {
+  const text = checkTaskText(input.text);
   let line = `- [ ] ${text}`;
   if (input.priority === "high") line += " ⏫";
   if (input.priority === "low") line += " 🔽";
@@ -247,11 +257,7 @@ export function updateTask(vault: Vault, idOrText: string, changes: TaskUpdate):
   if (Object.values(changes).every((v) => v === undefined)) {
     throw new Error("Nothing to update: pass text, due, priority, or status");
   }
-  const text = changes.text?.trim();
-  if (text !== undefined) {
-    if (text === "") throw new Error("Task text is empty");
-    if (/[\r\n]/.test(text)) throw new Error("Task text must be a single line");
-  }
+  const text = changes.text === undefined ? undefined : checkTaskText(changes.text);
   const update: TaskUpdate = { ...changes, text };
   if (update.due != null && !isCalendarDate(update.due)) {
     throw new Error(`Invalid due date (want YYYY-MM-DD): ${update.due}`);

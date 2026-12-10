@@ -44,6 +44,21 @@ describe("extractLinks", () => {
     const body = "```\n[[NotALink]]\n```\nand `[[AlsoNot]]` but [[Real]]";
     expect(extractLinks(body).map((l) => l.target)).toEqual(["Real"]);
   });
+
+  it("ignores links and tags inside double-backtick code", () => {
+    const body = "``[[Ghost]] #ghost `tick` `` then `a` [[Real]] and ``b``";
+    expect(extractLinks(body).map((l) => l.target)).toEqual(["Real"]);
+    expect(extractInlineTags(body)).toEqual([]);
+  });
+
+  it("keeps loading when frontmatter lists hold mappings", () => {
+    const note = parse(
+      "notes/Odd.md",
+      "---\ntags: [real, {toString: null}, {a: b}]\naliases: [2026-01-05]\n---\n# Odd\n",
+    );
+    expect(note.tags).toEqual(["real"]);
+    expect(note.aliases).toEqual(["2026-01-05"]);
+  });
 });
 
 describe("extractInlineTags", () => {
@@ -260,6 +275,18 @@ describe("frontmatter boundaries", () => {
     const noKeys = stringifyNote(body, {});
     expect(parse("notes/A.md", noKeys).frontmatter).toEqual({});
     expect(parse("notes/A.md", noKeys).body).toBe(`${body}\n`);
+  });
+
+  it("keeps a link between backtick runs that don't pair up", () => {
+    const note = parse("notes/A.md", "``[[Real]]`\n`` `[[Code]]` ``");
+    expect(note.links.map((l) => l.target)).toEqual(["Real"]);
+  });
+
+  it("keeps trailing blank lines that are part of a frontmatter value", () => {
+    for (const m of ["a\n\n", "a\n\n\n", "a\n", "a"]) {
+      const written = stringifyNote("x", { m });
+      expect(parse("notes/A.md", written).frontmatter.m, JSON.stringify(m)).toBe(m);
+    }
   });
 
   it("writes the same layout gray-matter did, so existing notes don't churn", () => {
