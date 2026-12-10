@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { globSync } from "tinyglobby";
 import { folderTypeMap, loadConfig } from "./config.js";
@@ -13,6 +14,7 @@ import {
   assertInside,
   atomicWriteFile,
   canonicalNotePath,
+  createFileExclusive,
   errorCode,
   realNotePath,
   withNoteLock,
@@ -28,6 +30,16 @@ export interface VaultOptions {
   include?: string[];
   /** The brain.config.json scope these limits came from, for messages. */
   scope?: string;
+}
+
+/** Whether anything, a dangling symlink included, is at this path. */
+function pathTaken(abs: string): boolean {
+  try {
+    fs.lstatSync(abs);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export interface CreateNoteInput {
@@ -144,10 +156,9 @@ export class Vault {
     }
   }
 
-  /** Rescan the vault, reparsing only files whose stat signature changed. */
-  refresh(): void {
-    const files = globSync("**/*.md", {
-      cwd: this.dir,
+  /** Which files a scan skips: tooling folders, templates, agents, and `ignore` globs. */
+  private scanOptions() {
+    return {
       ignore: [
         "node_modules/**",
         ".git/**",
@@ -158,7 +169,34 @@ export class Vault {
         ...this.config.ignore,
       ],
       dot: false,
-    });
+    };
+  }
+
+  /**
+   * The notes among `rels` a scan would skip, found before anything is
+   * written: the same glob runs over empty stand-ins in a temporary folder.
+   */
+  private hiddenFromScan(rels: string[]): string[] {
+    const notes = rels.filter((rel) => rel.toLowerCase().endsWith(".md"));
+    if (notes.length === 0) return [];
+    const mirror = fs.mkdtempSync(path.join(os.tmpdir(), "big-brain-scan-"));
+    try {
+      for (const rel of notes) {
+        fs.mkdirSync(path.join(mirror, path.dirname(rel)), { recursive: true });
+        fs.writeFileSync(path.join(mirror, rel), "");
+      }
+      const seen = new Set(
+        globSync("**/*.md", { cwd: mirror, ...this.scanOptions() }).map((p) => toPosix(p)),
+      );
+      return notes.filter((rel) => !seen.has(rel));
+    } finally {
+      fs.rmSync(mirror, { recursive: true, force: true });
+    }
+  }
+
+  /** Rescan the vault, reparsing only files whose stat signature changed. */
+  refresh(): void {
+    const files = globSync("**/*.md", { cwd: this.dir, ...this.scanOptions() });
     const seen = new Set<string>();
     for (const rel of files) {
       const posix = toPosix(rel);
@@ -642,10 +680,123 @@ export class Vault {
    * Best-effort: never throws, so a git problem can't break a save. Public so
    * write paths outside this class (e.g. task completion) can trigger it too.
    */
-  commit(message: string, touchedPaths: string[]): void {
+  commit(message: string, touchedPaths: string[], timeoutMs?: number): void {
     // A write through a symlink changes the file it points to; stage that too.
     const real = touchedPaths.map((p) => canonicalNotePath(this.dir, p));
-    autoCommit(this.dir, message, this.config.git, [...new Set([...touchedPaths, ...real])]);
+    autoCommit(
+      this.dir,
+      message,
+      this.config.git,
+      [...new Set([...touchedPaths, ...real])],
+      timeoutMs,
+    );
+  }
+
+  /**
+   * Add new files in one batch, such as the notes and attachments of an
+   * import. A path that already exists is skipped, never replaced, so the
+   * batch can run again. Each file gets a single note's checks (read-only,
+   * scope, visible, inside the vault); one commit covers them all. On an
+   * error, the files this batch added are removed and nothing is committed.
+   * `copyFrom` copies a file from disk without reading it into memory.
+   * `dryRun` runs every check and reports what would be added, writing nothing.
+   */
+  addFiles(
+    files: Array<
+      { path: string; content: string | Uint8Array } | { path: string; copyFrom: string }
+    >,
+    message: string,
+    opts: { dryRun?: boolean; onProgress?: (done: number, total: number) => void } = {},
+  ): { added: string[]; skipped: string[] } {
+    const planned = files.map((file) => {
+      const rel = this.vaultFolder(file.path);
+      if (rel === "" || rel !== toPosix(file.path).replace(/^\.\//, "")) {
+        throw new Error(`Not a plain vault-relative file path: ${file.path}`);
+      }
+      // Not only notes: an attachment in a dot-folder or the agents folder
+      // would be just as invisible.
+      this.assertVisible(rel);
+      this.assertWritable(rel);
+      const abs = path.join(this.dir, rel);
+      // A symlinked folder on the way would carry the file out of the vault.
+      this.assertInsideVault(abs);
+      return { ...file, rel, abs };
+    });
+    // Checked before writing, so a dry run refuses exactly what a real run would.
+    const hidden = this.hiddenFromScan(planned.map((f) => f.rel));
+    if (hidden.length > 0) {
+      throw new Error(
+        `${hidden[0]} is ignored by the vault (brain.config.json ignore); choose another folder`,
+      );
+    }
+    if (opts.dryRun) {
+      const skipped = planned.filter((f) => pathTaken(f.abs)).map((f) => f.rel);
+      const taken = new Set(skipped);
+      return { added: planned.map((f) => f.rel).filter((rel) => !taken.has(rel)), skipped };
+    }
+    const added: Array<{ rel: string; abs: string; written: fs.Stats }> = [];
+    const skipped: string[] = [];
+    let bytes = 0;
+    try {
+      for (const [i, file] of planned.entries()) {
+        const written = withNoteLock(this.dir, file.rel, () => {
+          this.assertInsideVault(file.abs);
+          this.assertWritable(file.rel);
+          if (pathTaken(file.abs)) return undefined;
+          // Created only if still absent: never replaces a file another
+          // program made since the check.
+          const created = createFileExclusive(
+            file.abs,
+            "copyFrom" in file ? { copyFrom: file.copyFrom } : { content: file.content },
+          );
+          return created ? fs.lstatSync(file.abs) : undefined;
+        });
+        if (written) {
+          added.push({ rel: file.rel, abs: file.abs, written });
+          bytes += written.size;
+        } else skipped.push(file.rel);
+        opts.onProgress?.(i + 1, planned.length);
+      }
+      this.refresh();
+      const hidden = added.filter(
+        (f) => f.rel.toLowerCase().endsWith(".md") && !this.notesByPath.has(f.rel),
+      );
+      if (hidden.length > 0) {
+        throw new Error(
+          `${hidden[0]!.rel} is ignored by the vault (brain.config.json ignore); choose another folder`,
+        );
+      }
+    } catch (err) {
+      // Undo only what this batch wrote and nobody has replaced since.
+      for (const file of added) {
+        try {
+          const now = fs.lstatSync(file.abs);
+          if (
+            now.ino === file.written.ino &&
+            now.size === file.written.size &&
+            now.mtimeMs === file.written.mtimeMs
+          ) {
+            fs.rmSync(file.abs);
+          }
+        } catch {
+          // already gone
+        }
+      }
+      this.refresh();
+      throw err;
+    }
+    if (added.length > 0) {
+      // git hashes every byte it stages: allow 10 s, plus a second per 50 MB
+      // and per 500 files.
+      const timeoutMs =
+        10_000 + Math.ceil(bytes / 50_000_000) * 1000 + Math.ceil(added.length / 500) * 1000;
+      this.commit(
+        message,
+        added.map((f) => f.rel),
+        timeoutMs,
+      );
+    }
+    return { added: added.map((f) => f.rel), skipped };
   }
 
   /** Read a template file's content, if it exists. */

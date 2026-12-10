@@ -185,3 +185,67 @@ export function atomicWriteFile(linkOrFile: string, content: string | Uint8Array
     }
   }
 }
+
+/**
+ * Create a file that must not exist yet, atomically: written, or copied, to
+ * a temporary file beside it, flushed, then hard-linked into place. The link
+ * fails rather than replace a file another program created meanwhile (an
+ * editor, a sync client), where a rename would replace it. Returns false
+ * when the file already exists. A copy streams from disk, so a large
+ * attachment is never held in memory, and it gets ordinary permissions,
+ * not the source's (a read-only file in an export stays editable here).
+ */
+export function createFileExclusive(
+  dest: string,
+  from: { content: string | Uint8Array } | { copyFrom: string },
+): boolean {
+  const dir = path.dirname(dest);
+  const temp = path.join(dir, `.${randomUUID()}.tmp`);
+  fs.mkdirSync(dir, { recursive: true });
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(temp, "wx", 0o666);
+    if ("content" in from) fs.writeFileSync(fd, from.content);
+    else copyInto(fd, from.copyFrom);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    try {
+      fs.linkSync(temp, dest);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return false;
+      if (!["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV"].includes(code ?? "")) throw err;
+      // A filesystem without hard links: an exclusive create still never
+      // replaces a file, though a reader could see it half copied.
+      try {
+        fs.copyFileSync(temp, dest, fs.constants.COPYFILE_EXCL);
+      } catch (copyErr) {
+        if ((copyErr as NodeJS.ErrnoException).code === "EEXIST") return false;
+        throw copyErr;
+      }
+    }
+    return true;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    try {
+      fs.unlinkSync(temp);
+    } catch {
+      // never created
+    }
+  }
+}
+
+/** Copy a file's bytes into an open file, a megabyte at a time. */
+function copyInto(fd: number, source: string): void {
+  const src = fs.openSync(source, "r");
+  try {
+    const buf = Buffer.allocUnsafe(1 << 20);
+    for (let n = fs.readSync(src, buf, 0, buf.length, null); n > 0; ) {
+      for (let off = 0; off < n; ) off += fs.writeSync(fd, buf, off, n - off);
+      n = fs.readSync(src, buf, 0, buf.length, null);
+    }
+  } finally {
+    fs.closeSync(src);
+  }
+}
