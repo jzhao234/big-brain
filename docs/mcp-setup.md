@@ -118,6 +118,24 @@ Hosted connectors such as ChatGPT's custom MCP servers sign in with OAuth and ha
 
 Add `--ui` to also serve the [web UI](../README.md#see-it-the-web-ui) at `/` on that hostname, signed in by the same Access application: open `https://brain.example.com/` in a browser, sign in, and browse. It needs `--auth cloudflare-access`, since a browser can't send the bearer token; the server refuses to start with `--ui` otherwise. Every page and API request needs a valid Access JWT, exactly like `/mcp`, and `/health` stays open. The UI only reads: its API offers the graph, one note by its exact path, and search. API answers are never cached (`Cache-Control: no-store`), and every page is served under a strict Content Security Policy. The UI has its own allowance of 600 requests a minute per client, counted like `/mcp`'s and far more than browsing takes.
 
+### Read-only and scoped connections
+
+A web client is the least supervised writer your vault has. Two limits keep it inside what you allow, and both apply on the server, whatever the client asks for:
+
+- **Read-only.** `--read-only` (on `mcp-http`, `mcp` or `big-brain-mcp`) offers only the tools that read, sends instructions that say the connection can't save, and refuses every write in the vault itself.
+- **Scopes.** Name the folders a connection may see in `brain.config.json`:
+
+  ```json
+  "scopes": {
+    "personal": { "include": ["life", "inbox", "daily", "AGENTS.md"] },
+    "glance": { "include": ["life"], "readOnly": true }
+  }
+  ```
+
+  `mcp-http` serves each scope at its own endpoint, `https://brain.example.com/mcp/personal`, signed in exactly like `/mcp`. Give a client that URL instead of `/mcp`: notes outside the scope are never read (search, links, overview and related notes leave them out), and writes outside it are refused, including a move into the archive unless the archive is included. A folder reached through a symlink counts where it really is. Over stdio, `big-brain-mcp --scope personal` does the same. A scope's `readOnly: true` can't be lifted from the command line, and `--read-only` makes every scope read-only too. Restart the server after changing `scopes`.
+
+A single note can also be locked against every big-brain write with `locked: true` in its frontmatter ([vault spec](vault-spec.md#locked-notes)).
+
 ## ChatGPT / OpenAI
 
 ChatGPT's connector system and the OpenAI Agents SDK both speak MCP. Local stdio needs a bridge; ChatGPT's custom MCP servers connect to the HTTP endpoint through an OAuth gateway, such as [Cloudflare Access](#behind-cloudflare-access-chatgpt). Once connected, paste `prompts/agent-instructions.md` into Custom Instructions.

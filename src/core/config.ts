@@ -23,7 +23,11 @@ export const DEFAULT_CONFIG: BrainConfig = {
   git: { autoCommit: false, autoPush: false },
   embeddings: { enabled: false, model: "Xenova/all-MiniLM-L6-v2" },
   context: { maxChars: 4000, paths: [] },
+  scopes: {},
 };
+
+/** A scope name: it becomes part of a URL path (`/mcp/<name>`). */
+export const SCOPE_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 export function loadConfig(vaultDir: string): BrainConfig {
   const file = path.join(vaultDir, CONFIG_FILENAME);
@@ -48,6 +52,20 @@ export function loadConfig(vaultDir: string): BrainConfig {
     git: { ...DEFAULT_CONFIG.git, ...(raw.git ?? {}) },
     embeddings: { ...DEFAULT_CONFIG.embeddings, ...(raw.embeddings ?? {}) },
     context: { ...DEFAULT_CONFIG.context, ...(raw.context ?? {}) },
+    scopes: Object.fromEntries(
+      Object.entries(raw.scopes ?? {}).map(([name, scope]) => [
+        name,
+        {
+          ...scope,
+          include: scope.include.map((entry, i) => {
+            const field = `${file}: scopes.${name}.include[${i}]`;
+            const folder = normalizeFolder(entry, field);
+            if (folder === "") throw new Error(`${field} must name a folder or file: ${entry}`);
+            return folder;
+          }),
+        },
+      ]),
+    ),
   };
 }
 
@@ -135,6 +153,27 @@ function validateConfig(value: unknown, file: string): Partial<BrainConfig> {
   const maxChars = isObject(raw.context) ? raw.context.maxChars : undefined;
   if (maxChars !== undefined && !validMaxChars(maxChars)) {
     fail("context.maxChars", `a whole number from ${MIN_CONTEXT_CHARS} to ${MAX_CONTEXT_CHARS}`);
+  }
+  if (raw.scopes !== undefined) {
+    if (!isObject(raw.scopes)) fail("scopes", "an object of named scopes");
+    for (const [name, scope] of Object.entries(raw.scopes as Record<string, unknown>)) {
+      const at = `scopes.${name}`;
+      if (!SCOPE_NAME.test(name)) {
+        fail(`${at}`, "named with lowercase letters, digits, - or _ (at most 32)");
+      }
+      if (!isObject(scope)) fail(at, "an object");
+      const s = scope as Record<string, unknown>;
+      if (
+        !Array.isArray(s.include) ||
+        s.include.length === 0 ||
+        !s.include.every((e) => typeof e === "string" && e.trim().replace(/^\.\/?$/, "") !== "")
+      ) {
+        fail(`${at}.include`, "a list of the folders and files it may see, at least one");
+      }
+      if (s.readOnly !== undefined && typeof s.readOnly !== "boolean") {
+        fail(`${at}.readOnly`, "true or false");
+      }
+    }
   }
   if (raw.ignore !== undefined) {
     if (!Array.isArray(raw.ignore) || !raw.ignore.every((g) => typeof g === "string")) {

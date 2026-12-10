@@ -52,6 +52,20 @@ Save as you go, without waiting to be asked, whenever something worth rememberin
 
 Before your first write in a conversation, check for the vault's own rules (read_note "AGENTS.md", or "CLAUDE.md") and follow them over these defaults. Prefer adding over rewriting; fix one passage with edit_note. Skip small talk and what the vault already says, never store secrets or credentials, and after saving tell the user in one line what you saved and where.`;
 
+/** For a connection that can only read: the same habits, minus saving. */
+export const READ_ONLY_INSTRUCTIONS = `big-brain is the user's second brain: a markdown vault that their AI assistants share as long-term memory. This connection is read-only: you can search and read the vault but not change it, so don't offer to save anything through it.
+
+Read first. When the conversation touches the user's projects, work, people, plans or past decisions, call brain_overview or search_notes before answering, and trust what the vault says over your assumptions.`;
+
+/** The instructions for this vault: read-only or not, and what part of the vault it sees. */
+export function serverInstructions(vault: Vault): string {
+  const base = vault.readOnly ? READ_ONLY_INSTRUCTIONS : SERVER_INSTRUCTIONS;
+  if (vault.include === undefined) return base;
+  return `${base}
+
+This connection sees only part of the vault: ${vault.include.join(", ")}. Notes elsewhere don't exist here, so a missing note may still be in the vault as a whole.`;
+}
+
 function text(s: string) {
   return { content: [{ type: "text" as const, text: s }] };
 }
@@ -128,7 +142,7 @@ type ToolCallback = (...args: unknown[]) => unknown;
 export function buildServer(vault: Vault, options: ServerOptions = {}): McpServer {
   const server = new McpServer(
     { name: "big-brain", version: VERSION },
-    { instructions: SERVER_INSTRUCTIONS },
+    { instructions: serverInstructions(vault) },
   );
   const fresh = <T>(fn: () => T): T => {
     vault.refresh();
@@ -144,10 +158,12 @@ export function buildServer(vault: Vault, options: ServerOptions = {}): McpServe
     config: object,
     cb: ToolCallback,
   ) => RegisteredTool;
-  const tool = ((name: string, config: object, cb: ToolCallback) =>
-    register(name, config, (...args) =>
-      commitAs(caller(), () => cb(...args)),
-    )) as unknown as typeof server.registerTool;
+  // A read-only vault lists only the tools that read: a client never sees a
+  // write it can't make. Anything not marked read-only counts as a write.
+  const tool = ((name: string, config: { annotations?: ToolAnnotations }, cb: ToolCallback) => {
+    if (vault.readOnly && config.annotations?.readOnlyHint !== true) return undefined;
+    return register(name, config, (...args) => commitAs(caller(), () => cb(...args)));
+  }) as unknown as typeof server.registerTool;
 
   tool(
     "brain_overview",
@@ -780,12 +796,15 @@ export function buildServer(vault: Vault, options: ServerOptions = {}): McpServe
           role: "user" as const,
           content: {
             type: "text" as const,
-            text: "Call brain_overview to load my second brain, then briefly tell me: what I'm actively working on, anything overdue or due soon, and what's piled up in the inbox. Keep it to one screen. As we work, capture new information into the vault (capture/daily_log/append_note) and keep project statuses and tasks up to date.",
+            text: `Call brain_overview to load my second brain, then briefly tell me: what I'm actively working on, anything overdue or due soon, and what's piled up in the inbox. Keep it to one screen.${vault.readOnly ? "" : " As we work, capture new information into the vault (capture/daily_log/append_note) and keep project statuses and tasks up to date."}`,
           },
         },
       ],
     }),
   );
+
+  // The review and inbox prompts exist to change the vault.
+  if (vault.readOnly) return server;
 
   server.registerPrompt(
     "weekly-review",
