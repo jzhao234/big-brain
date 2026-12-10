@@ -173,6 +173,12 @@ function validateConfig(value: unknown, file: string): Partial<BrainConfig> {
       if (s.readOnly !== undefined && typeof s.readOnly !== "boolean") {
         fail(`${at}.readOnly`, "true or false");
       }
+      // A misspelled limit ("read_only") must not quietly leave a scope open.
+      for (const key of Object.keys(s)) {
+        if (key !== "include" && key !== "readOnly") {
+          fail(`${at}.${key}`, "not set: a scope takes only include and readOnly");
+        }
+      }
     }
   }
   if (raw.ignore !== undefined) {

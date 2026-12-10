@@ -132,7 +132,11 @@ A web client is the least supervised writer your vault has. Two limits keep it i
   }
   ```
 
-  `mcp-http` serves each scope at its own endpoint, `https://brain.example.com/mcp/personal`, signed in exactly like `/mcp`. Give a client that URL instead of `/mcp`: notes outside the scope are never read (search, links, overview and related notes leave them out), and writes outside it are refused, including a move into the archive unless the archive is included. A folder reached through a symlink counts where it really is. Over stdio, `big-brain-mcp --scope personal` does the same. A scope's `readOnly: true` can't be lifted from the command line, and `--read-only` makes every scope read-only too. Restart the server after changing `scopes`.
+  `mcp-http` serves each scope at its own endpoint, `https://brain.example.com/mcp/personal`. Give a client that URL instead of `/mcp`: notes outside the scope are never read (search, links, overview, related notes, history and vault health leave them out), and writes outside it are refused. A note's history stops where it moved in from outside the scope. A path counts where it really is: a symlink to a folder outside the scope, or outside the vault, is outside the scope. Over stdio, `big-brain-mcp --scope personal` does the same. A scope's `readOnly: true` can't be lifted from the command line, and `--read-only` makes every scope read-only too. A misspelled scope setting (`read_only`) is an error, not ignored. Restart the server after changing `scopes`.
+
+  Archiving moves `life/x.md` to `archive/life/x.md`, so a scope that should archive its own notes includes `archive/life`, not `archive`, which would show every archived note. `AGENTS.md` above lets the client read the vault's rules; add `locked: true` to it so the client can't change them.
+
+  Every endpoint of one `mcp-http` accepts the same sign-in, so a scope limits what a client's model can reach, not who can reach the rest: anyone holding that token, or allowed by that Access application, can use `/mcp`. For a hard boundary, run a second server on its own port with `--scope personal` (it serves only that scope, at `/mcp`) behind its own token or Access application.
 
 A single note can also be locked against every big-brain write with `locked: true` in its frontmatter ([vault spec](vault-spec.md#locked-notes)).
 

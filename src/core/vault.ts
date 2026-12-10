@@ -14,6 +14,7 @@ import {
   atomicWriteFile,
   canonicalNotePath,
   errorCode,
+  realNotePath,
   withNoteLock,
 } from "./write.js";
 
@@ -103,14 +104,30 @@ export class Vault {
   /**
    * Whether a vault-relative path is inside this vault's scope, by its path
    * and by where it really lives, so a symlink inside an included folder
-   * can't reach a folder outside it.
+   * can't reach a folder outside it, or outside the vault.
    */
   inScope(rel: string): boolean {
     const include = this.include;
     if (include === undefined) return true;
     const covered = (p: string) =>
       include.some((entry) => p === entry || p.startsWith(`${entry}/`));
-    return covered(rel) && covered(canonicalNotePath(this.dir, rel));
+    if (!covered(rel)) return false;
+    // Where it really is must be covered too; somewhere outside the vault, or
+    // a path that can't be resolved, is not.
+    const real = realNotePath(this.dir, rel);
+    return real !== undefined && covered(real);
+  }
+
+  /** Parse a file's text as the note at `rel`, whether or not the vault lists it. */
+  private parseFile(rel: string, abs: string, raw: string): Note {
+    return parseNote({
+      relPath: rel,
+      absPath: abs,
+      raw,
+      mtimeMs: 0,
+      folderTypes: this.folderTypes,
+      archiveFolder: this.config.folders.archive,
+    });
   }
 
   /** Refuse a write in read-only mode or outside the scope, before anything changes. */
@@ -324,16 +341,16 @@ export class Vault {
       this.assertWritable(rel);
       note = withNoteLock(this.dir, rel, () => {
         this.assertInsideVault(abs);
+        this.assertWritable(rel);
         const exists = fs.existsSync(abs);
         if (exists && !input.overwrite) {
           if (unique) return undefined;
           throw new Error(`Note already exists: ${rel} (pass overwrite to replace it)`);
         }
-        if (exists) {
-          const current = this.reloadPath(rel);
-          if (current) assertUnlocked(current);
-        }
         const previous = exists ? fs.readFileSync(abs, "utf8") : undefined;
+        // The file itself, not the vault's view of it: one the vault doesn't
+        // list (an ignored folder, another letter case) may still be locked.
+        if (previous !== undefined) assertUnlocked(this.parseFile(rel, abs, previous));
         atomicWriteFile(abs, content);
         const created = this.reloadPath(rel);
         if (!created) {
@@ -366,6 +383,7 @@ export class Vault {
     const updated = withNoteLock(this.dir, notePath, () => {
       const note = this.reloadPath(notePath);
       if (!note) throw new Error(`Note changed or moved before it could be written: ${notePath}`);
+      this.assertWritable(notePath);
       assertUnlocked(note);
       // Mutations always work on LF text (even a minority of CRLF lines would
       // break line-based edits); the result is written back with the file's
@@ -523,10 +541,14 @@ export class Vault {
     const current = this.get(ref);
     if (!current) throw new Error(`Note not found: ${ref}`);
     const notePath = current.path;
+    this.assertWritable(notePath);
+    assertUnlocked(current);
     let source: RevertSource | undefined;
     const updated = withNoteLock(this.dir, notePath, () => {
       const note = this.reloadPath(notePath);
       if (!note) throw new Error(`Note changed or moved before it could be reverted: ${notePath}`);
+      this.assertWritable(notePath);
+      assertUnlocked(note);
       // Chosen under the lock, from the note that is here now: one archived
       // and replaced meanwhile has a history of its own.
       source = versionText(this, note, commit);
@@ -576,6 +598,8 @@ export class Vault {
         const current = this.reloadPath(sourcePath);
         if (!current)
           throw new Error(`Note changed or moved before it could be archived: ${sourcePath}`);
+        this.assertWritable(sourcePath);
+        this.assertWritable(destRel);
         assertUnlocked(current);
         const destAbs = path.join(this.dir, destRel);
         // The folder holding the entry, not only the file it may link to: a
@@ -734,7 +758,9 @@ export function isLocked(note: Note): boolean {
   if (note.frontmatter.locked === true) return true;
   if (note.frontmatterError === undefined) return false;
   const head = toLF(note.raw).split("\n").slice(0, note.bodyLine).join("\n");
-  return /^locked:\s*true\s*(#.*)?$/m.test(head);
+  // Any YAML spelling of `locked: true` (quoted key, space before the
+  // colon, True or TRUE): with the block unreadable, fail closed.
+  return /^(?:locked|"locked"|'locked')[ \t]*:[ \t]*(?:true|True|TRUE)[ \t]*(?:#.*)?$/m.test(head);
 }
 
 function assertUnlocked(note: Note): void {

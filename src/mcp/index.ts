@@ -16,12 +16,21 @@ interface Args {
 
 function parseArgs(argv: string[]): Args {
   const out: Args = {};
+  // A flag missing its value (`--scope $EMPTY`) must not fall back to the
+  // whole vault.
+  const value = (flag: string, given: string | undefined): string => {
+    if (given === undefined || given === "" || given.startsWith("-")) {
+      console.error(`big-brain-mcp: ${flag} needs a value`);
+      process.exit(2);
+    }
+    return given;
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--vault" || a === "-v") out.vault = argv[++i];
-    else if (a?.startsWith("--vault=")) out.vault = a.slice("--vault=".length);
-    else if (a === "--scope") out.scope = argv[++i];
-    else if (a?.startsWith("--scope=")) out.scope = a.slice("--scope=".length);
+    if (a === "--vault" || a === "-v") out.vault = value(a, argv[++i]);
+    else if (a?.startsWith("--vault=")) out.vault = value("--vault", a.slice("--vault=".length));
+    else if (a === "--scope") out.scope = value(a, argv[++i]);
+    else if (a?.startsWith("--scope=")) out.scope = value("--scope", a.slice("--scope=".length));
     else if (a === "--read-only") out.readOnly = true;
     else if (a === "--help" || a === "-h") {
       console.error(

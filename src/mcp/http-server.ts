@@ -396,7 +396,12 @@ export function createRemoteMcpApp(vault: Vault, options: RemoteMcpOptions) {
   const scoped = new Map<string, Vault>();
   app.post("/mcp/:scope", (req: Request, res: Response) => {
     const name = String(req.params.scope);
-    if (!SCOPE_NAME.test(name) || !Object.hasOwn(vault.config.scopes, name)) {
+    // A server opened on one scope serves that scope at /mcp and nothing else.
+    if (
+      vault.scope !== undefined ||
+      !SCOPE_NAME.test(name) ||
+      !Object.hasOwn(vault.config.scopes, name)
+    ) {
       return jsonRpcError(res, 404, -32000, "No such scope");
     }
     let target = scoped.get(name);

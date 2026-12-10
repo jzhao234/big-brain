@@ -89,8 +89,10 @@ function versions(vault: Vault, note: Note, limit: number): Located[] {
   const inVault = (repoPath: string) =>
     repoPath.startsWith(prefix) ? repoPath.slice(prefix.length) : repoPath;
   // A path outside the vault's folder (a vault kept in a subfolder of a
-  // repository) is not one of its notes: history stops where the note came in.
-  const visible = (repoPath: string) => repoPath.startsWith(prefix);
+  // repository), or outside a scoped vault's folders, is not one of its
+  // notes: history stops where the note came in.
+  const visible = (repoPath: string) =>
+    repoPath.startsWith(prefix) && vault.inScope(inVault(repoPath));
   const result: Located[] = [];
   // With -z every field ends in NUL, which no path or message can contain:
   // a header (RECORD, then FIELD-separated values), then for a commit that

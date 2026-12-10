@@ -96,7 +96,7 @@ Unknown keys are preserved and shown; you can add your own.
 
 ### Locked notes
 
-`locked: true` in a note's frontmatter makes big-brain refuse every write to it, from any tool or the CLI: appends, edits, frontmatter changes (including removing the lock), task changes, archiving, overwriting and reverting. To change a locked note, edit it by hand or remove the line first. Only the YAML boolean counts (`locked: "true"`, a string, does not), and a block that doesn't parse still locks the note when it has a `locked: true` line. A lock binds big-brain only; an editor or a coding agent writing the file directly is not stopped.
+`locked: true` in a note's frontmatter makes big-brain refuse every write to it, from any tool or the CLI: appends, edits, frontmatter changes (including removing the lock), task changes, archiving, overwriting and reverting. To change a locked note, edit it by hand or remove the line first. Only the YAML boolean counts (`locked: "true"`, a string, does not), and a block that doesn't parse still locks the note when it has a `locked: true` line (any YAML spelling: `True`, a quoted key, a space before the colon). Overwriting checks the file itself, so a locked file the vault doesn't list (an ignored folder, another letter case) is protected too. A lock binds big-brain only; an editor or a coding agent writing the file directly is not stopped.
 
 The block must start on the first line (a leading UTF-8 BOM is fine) and both delimiters must be lines of exactly `---` (trailing spaces allowed). A note that opens with `---` but never closes it has no frontmatter: the line is read as a horizontal rule and everything stays body. Frontmatter is always YAML and must be a mapping of `key: value` lines; dates such as `2026-01-05` stay strings.
 

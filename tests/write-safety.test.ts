@@ -9,7 +9,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/core/config.js";
-import { noteHistory } from "../src/core/history.js";
+import { runDoctor } from "../src/core/doctor.js";
+import { noteDiff, noteHistory } from "../src/core/history.js";
 import { initVault } from "../src/core/scaffold.js";
 import { addTask, completeTask } from "../src/core/tasks.js";
 import { Vault } from "../src/core/vault.js";
@@ -82,6 +83,99 @@ describe("locked notes", () => {
     vault.updateFrontmatter("Deal", { locked: true });
     const first = noteHistory(vault, "Deal").versions.at(-1)!.commit;
     expect(() => vault.revertNote("Deal", first)).toThrow(/is locked/);
+  });
+});
+
+describe("review findings", () => {
+  const id = ["-c", "user.name=T", "-c", "user.email=t@x"];
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+  function repoWith(scopes: Record<string, unknown>, extra: Record<string, unknown> = {}): void {
+    git("init", "-q");
+    config({ git: { autoCommit: true, authorName: "T", authorEmail: "t@x" }, scopes, ...extra });
+    git("add", "-A");
+    git(...id, "commit", "-qm", "seed");
+  }
+
+  it("a scope's history stops where the note moved in from outside it", () => {
+    repoWith({ personal: { include: ["life"] } });
+    write("work/clients/Deal.md", "# Deal\n\nConfidential fee: 500k.\n");
+    git("add", "-A");
+    git(...id, "commit", "-qm", "client deal");
+    const secret = git("rev-parse", "HEAD").trim();
+    write("work/clients/Deal.md", "# Deal\n\nPublic part only.\n");
+    git(...id, "commit", "-qam", "scrub");
+    fs.mkdirSync(path.join(dir, "life"), { recursive: true });
+    git("mv", "work/clients/Deal.md", "life/Deal.md");
+    git(...id, "commit", "-qm", "move to life");
+    const vault = Vault.open(dir, { scope: "personal" });
+    const versions = noteHistory(vault, "Deal").versions;
+    expect(versions.map((v) => [v.message, v.change, v.previousPath])).toEqual([
+      ["move to life", "A", undefined],
+    ]);
+    expect(JSON.stringify(versions)).not.toContain("work/");
+    expect(noteDiff(vault, "Deal").diff).not.toContain("Confidential");
+    expect(() => noteDiff(vault, "Deal", { commit: secret })).toThrow(/did not change/);
+    expect(() => vault.revertNote("Deal", secret)).toThrow(/did not change/);
+    // The whole vault still sees all of it.
+    expect(noteHistory(new Vault(dir), "Deal").versions).toHaveLength(3);
+  });
+
+  it("a symlink to a folder outside the vault is outside every scope", () => {
+    config({ scopes: { personal: { include: ["life"] } } });
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "bb-outside-"));
+    try {
+      fs.writeFileSync(path.join(outside, "Runbook.md"), "# Runbook\n\nOther company's secrets.\n");
+      write("life/Garden.md", "# Garden\n");
+      fs.symlinkSync(outside, path.join(dir, "life", "ext"));
+      const vault = Vault.open(dir, { scope: "personal" });
+      expect(vault.notes().map((n) => n.path)).toEqual(["life/Garden.md"]);
+      expect(vault.get("life/ext/Runbook.md")).toBeUndefined();
+      expect(() => vault.createNote({ title: "Drop", folder: "life/ext" })).toThrow(/outside/);
+      expect(fs.existsSync(path.join(outside, "Drop.md"))).toBe(false);
+      // Without a scope, reads still follow such a link, as before.
+      expect(new Vault(dir).get("life/ext/Runbook.md")).toBeDefined();
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("overwriting checks the lock in the file itself, even one the vault doesn't list", () => {
+    config({ ignore: ["life/private/**"] });
+    const locked = "---\nlocked: true\n---\n\nSigned terms.\n";
+    write("life/private/Contract.md", locked);
+    const vault = new Vault(dir);
+    expect(() =>
+      vault.createNote({
+        title: "Contract",
+        folder: "life/private",
+        body: "unlocked\ud800",
+        overwrite: true,
+      }),
+    ).toThrow(/is locked/);
+    expect(fs.readFileSync(path.join(dir, "life/private/Contract.md"), "utf8")).toBe(locked);
+  });
+
+  it("a lock in unparsed frontmatter counts in any YAML spelling", () => {
+    const vault = () => new Vault(dir);
+    for (const line of ["locked: True", "locked: TRUE", '"locked": true', "locked : true"]) {
+      write("notes/Broken.md", `---\ntitle: [oops\n${line}\n---\nbody\n`);
+      expect(() => vault().editNote("Broken", "body", "changed"), line).toThrow(/is locked/);
+    }
+  });
+
+  it("vault health on a scope lists only the scope's uncommitted files", () => {
+    repoWith({ personal: { include: ["life"] } });
+    write("life/Garden.md", "# Garden\n");
+    write("work/clients/Secret Acquisition.md", "# Secret\n");
+    const scopedFindings = JSON.stringify(runDoctor(Vault.open(dir, { scope: "personal" })));
+    expect(scopedFindings).toContain("life/Garden.md");
+    expect(scopedFindings).not.toContain("Secret Acquisition");
+    expect(JSON.stringify(runDoctor(new Vault(dir)))).toContain("Secret Acquisition");
+  });
+
+  it("a misspelled scope setting is an error, not an open scope", () => {
+    config({ scopes: { glance: { include: ["life"], read_only: true } } });
+    expect(() => loadConfig(dir)).toThrow(/scopes.glance.read_only must be not set/);
   });
 });
 
@@ -260,6 +354,33 @@ describe("remote scopes", () => {
     expect(fs.existsSync(path.join(dir, "work/clients/Leak.md"))).toBe(false);
     await whole.close();
     await personal.close();
+  });
+
+  it("serves one scope alone at /mcp when opened on it", async () => {
+    config({ scopes: { personal: { include: ["life", "inbox"] } } });
+    write("life/Garden.md", "# Garden\n\nTomatoes.\n");
+    write("work/clients/Client X.md", "# Client X\n\nTomatoes contract.\n");
+    server = createRemoteMcpApp(Vault.open(dir, { scope: "personal" }), { token }).listen(
+      0,
+      "127.0.0.1",
+    );
+    await once(server, "listening");
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const only = await client(`${base}/mcp`);
+    const found = await only.callTool({ name: "search_notes", arguments: { query: "tomatoes" } });
+    expect(textOf(found)).toContain("life/Garden.md");
+    expect(textOf(found)).not.toContain("Client X");
+    const other = await fetch(`${base}/mcp/personal`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(other.status).toBe(404);
+    await only.close();
   });
 
   it("refuses unknown scopes and unsigned requests", async () => {

@@ -1352,6 +1352,7 @@ program
   )
   .option("--ui", "also serve the read-only web UI at / (needs --auth cloudflare-access)")
   .option("--read-only", "offer only the tools that read; refuse every write")
+  .option("--scope <name>", "serve only this scope from brain.config.json, at /mcp")
   .action(
     (opts: {
       host: string;
@@ -1363,6 +1364,7 @@ program
       accessAud?: string;
       ui?: boolean;
       readOnly?: boolean;
+      scope?: string;
     }) => {
       const globalOpts = program.opts<{ vault?: string }>();
       const serverPath = path.join(
@@ -1381,6 +1383,7 @@ program
       if (opts.accessAud !== undefined) args.push("--access-aud", opts.accessAud);
       if (opts.ui) args.push("--ui");
       if (opts.readOnly) args.push("--read-only");
+      if (opts.scope !== undefined) args.push("--scope", opts.scope);
       const child = spawn(process.execPath, [serverPath, ...args], { stdio: "inherit" });
       child.on("exit", (code, signal) =>
         process.exit(code ?? (signal ? 128 + os.constants.signals[signal] : 1)),
