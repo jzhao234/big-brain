@@ -218,7 +218,7 @@ export function buildServer(vault: Vault, options: ServerOptions = {}): McpServe
       title: "Related notes",
       annotations: READS,
       description:
-        "Find notes related to a given note, with reasons: direct links, shared link-neighbors, shared (rarity-weighted) tags, unlinked title mentions, and semantic similarity when embeddings are enabled. Use to pull surrounding context before working on a topic, or to find where a new note should link.",
+        "Find notes related to a given note, with reasons: direct links, shared link-neighbors, shared (rarity-weighted) tags, unlinked title mentions, and semantic similarity where the semantic add-on is installed. Use to pull surrounding context before working on a topic, or to find where a new note should link.",
       inputSchema: {
         ref: z.string().describe("Note path, title, or alias"),
         limit: z.number().int().min(1).max(25).optional().describe("Max results (default 8)"),

@@ -53,6 +53,20 @@ export const ADDON_INSTALL =
  */
 export class EmbeddingsAddOnMissing extends Error {}
 
+/** What to tell someone whose semantic search can't run for want of the add-on. */
+export const ADDON_MISSING = `Semantic search needs ${ADDON}, which isn't installed, so search uses full-text matching only. Install it alongside big-brain (${ADDON_INSTALL}), or set embeddings.enabled to false.`;
+
+/** Notes to embed at once before search says why it is slow. */
+const BUILD_NOTICE_AT = 20;
+
+/** Say once that a first (or large) index build is under way, since it takes a while. */
+export function buildNotice(count: number): void {
+  if (count < BUILD_NOTICE_AT) return;
+  warnOnce(
+    `building the semantic index for ${count} notes (one time; later searches embed only what changed, and \`big-brain index\` does it ahead of time)`,
+  );
+}
+
 /** Whether the add-on can be found from here, without loading it. */
 export function embeddingsAddOnInstalled(): boolean {
   try {
@@ -83,6 +97,8 @@ export async function createEmbeddingProvider(
   config: EmbeddingsConfig,
 ): Promise<EmbeddingProvider> {
   if (cachedProvider && cachedProvider.id === config.model) return cachedProvider;
+  // Missing is expected and quiet; found but failing to load is a fault.
+  if (!embeddingsAddOnInstalled()) throw new EmbeddingsAddOnMissing(ADDON_MISSING);
   let transformers: TransformersModule;
   try {
     // Non-literal specifier: this is an optional runtime add-on, so module
@@ -92,13 +108,6 @@ export async function createEmbeddingProvider(
     transformers = (await import(moduleName)) as unknown as TransformersModule;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const code = (err as { code?: unknown }).code;
-    // Missing is expected and quiet; installed but broken is worth a warning.
-    if (code === "ERR_MODULE_NOT_FOUND" && message.includes(`'${ADDON}'`)) {
-      throw new EmbeddingsAddOnMissing(
-        `Semantic search needs ${ADDON}, which isn't installed, so search uses full-text matching only. Install it alongside big-brain (${ADDON_INSTALL}), or set embeddings.enabled to false.`,
-      );
-    }
     throw new Error(`${ADDON} is installed but failed to load: ${message}`);
   }
   // Stable model cache that survives reinstalls of big-brain itself.
@@ -269,13 +278,15 @@ function serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
  * Give the cache folder its own `.gitignore`, so a vault made before the
  * template ignored `.bigbrain/` never sees the index as a file to commit.
  */
-function keepOutOfGit(dir: string): void {
+function keepOutOfGit(vaultDir: string, dir: string): void {
+  const file = path.join(dir, ".gitignore");
   try {
-    fs.writeFileSync(path.join(dir, ".gitignore"), "# big-brain cache, rebuilt per machine\n*\n", {
-      flag: "wx",
-    });
+    // The folder itself may link elsewhere even when the index file inside
+    // it links back into the vault.
+    assertInside(vaultDir, file);
+    fs.writeFileSync(file, "# big-brain cache, rebuilt per machine\n*\n", { flag: "wx" });
   } catch {
-    // already there, or a read-only folder: the vault's own ignore rules apply
+    // already there, outside the vault, or read-only: the vault's own ignore rules apply
   }
 }
 
@@ -319,10 +330,15 @@ export class SemanticIndex {
    * save merges into whatever another process wrote meanwhile, so neither
    * side's freshly embedded notes are lost.
    */
-  ensure(notes: Note[], provider: EmbeddingProvider): Promise<number> {
+  ensure(
+    notes: Note[],
+    provider: EmbeddingProvider,
+    onStart?: (count: number) => void,
+  ): Promise<number> {
     return serialized(this.file, async () => {
       this.data = this.read();
       const stale = this.stale(notes);
+      if (stale.length > 0) onStart?.(stale.length);
       const embedded: Record<string, NoteVectors> = {};
       for (const note of stale) {
         const chunks = chunkNote(note);
@@ -361,7 +377,7 @@ export class SemanticIndex {
     // The cache folder can be a symlink; never write the index outside the vault.
     assertInside(this.vaultDir, this.file);
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    keepOutOfGit(path.dirname(this.file));
+    keepOutOfGit(this.vaultDir, path.dirname(this.file));
     withNoteLock(this.vaultDir, INDEX_LOCK_KEY, () => {
       const latest = this.read();
       for (const [p, vectors] of Object.entries(embedded)) {
@@ -471,7 +487,7 @@ export async function hybridSearch(
   try {
     const provider = deps.provider ?? (await createEmbeddingProvider(vault.config.embeddings));
     const index = new SemanticIndex(vault.dir, provider.id);
-    if (!deps.skipEnsure) await index.ensure(notes, provider);
+    if (!deps.skipEnsure) await index.ensure(notes, provider, buildNotice);
     const [queryVector] = await provider.embed([query]);
     semantic = index.query(queryVector!, pool, (p) => {
       const note = byPath.get(p);

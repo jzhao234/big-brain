@@ -21,11 +21,11 @@ All notable changes to big-brain. The format follows [Keep a Changelog](https://
 
 ### Changed
 
-- Semantic search is on by default (`embeddings.enabled` now defaults to `true`, and `big-brain init` writes `true`). It runs wherever `@huggingface/transformers` is installed; without it, search and related notes use full-text and link signals with no warning, and `big-brain doctor` notes it once. `BIG_BRAIN_SEMANTIC=off` turns it off for one process. The `.bigbrain/` cache folder now carries its own `.gitignore`.
+- Semantic search is on by default (`embeddings.enabled` now defaults to `true`, and `big-brain init` writes `true`). It runs wherever `@huggingface/transformers` is installed; without it, search and related notes use full-text and link signals with no warning, and `big-brain doctor` notes it once. `big-brain index` explains what to install rather than failing, and the first large index build says so on stderr. `BIG_BRAIN_SEMANTIC=off` turns it off for one process. The `.bigbrain/` cache folder now carries its own `.gitignore`.
 
 ### Fixed
 
-- Search keeps working when semantic search can't: if embeddings are enabled but the `@huggingface/transformers` add-on is missing or a model fails, `search_notes` and `big-brain search` return the full-text results and warn once, instead of failing every search.
+- Search keeps working when semantic search can't: if the `@huggingface/transformers` add-on is missing, `search_notes` and `big-brain search` quietly return the full-text results, and if it is installed but a model fails they warn once and do the same, instead of failing every search.
 - A note written through a symlink is written where it really lives, and two paths to one note (a symlinked folder) share one write lock, so concurrent appends can't lose each other's text. A write through a symlink also auto-commits the file it changed.
 - Nothing is written, moved or deleted outside the vault through a symlink: the embedding cache, `big-brain index --rebuild`, the lock folder and `archive_note` now check where their path really leads, as note writes already did.
 - Archiving a note that was never committed commits its archived copy instead of failing on the old path.

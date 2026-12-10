@@ -31,7 +31,13 @@ export const SCOPE_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 export function loadConfig(vaultDir: string): BrainConfig {
   const file = path.join(vaultDir, CONFIG_FILENAME);
-  if (!fs.existsSync(file)) return { ...DEFAULT_CONFIG, folders: { ...DEFAULT_CONFIG.folders } };
+  if (!fs.existsSync(file)) {
+    return {
+      ...DEFAULT_CONFIG,
+      folders: { ...DEFAULT_CONFIG.folders },
+      embeddings: semanticSwitch({ ...DEFAULT_CONFIG.embeddings }),
+    };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -70,12 +76,13 @@ export function loadConfig(vaultDir: string): BrainConfig {
 }
 
 /**
- * `BIG_BRAIN_SEMANTIC=off` turns semantic search off for this process,
- * whatever the vault says: for a quick run, CI, or tests that must not load
- * the add-on's model.
+ * `BIG_BRAIN_SEMANTIC=off` (or 0, false, no) turns semantic search off for
+ * this process, whatever the vault says: for a quick run, CI, or tests that
+ * must not load the add-on's model.
  */
 function semanticSwitch(embeddings: EmbeddingsConfig): EmbeddingsConfig {
-  return process.env.BIG_BRAIN_SEMANTIC === "off" ? { ...embeddings, enabled: false } : embeddings;
+  const off = /^(off|0|false|no)$/i.test(process.env.BIG_BRAIN_SEMANTIC?.trim() ?? "");
+  return off ? { ...embeddings, enabled: false } : embeddings;
 }
 
 /**

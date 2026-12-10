@@ -7,11 +7,16 @@ export function localDay(date: string): [number, number] {
   const y = Number(m?.[1]);
   const mo = Number(m?.[2]);
   const d = Number(m?.[3]);
-  const start = new Date(y, mo - 1, d);
+  // setFullYear, not new Date(y, …): the constructor reads years 0-99 as 19xx.
+  const start = new Date(0);
+  start.setFullYear(y, mo - 1, d);
+  start.setHours(0, 0, 0, 0);
   if (!m || start.getFullYear() !== y || start.getMonth() !== mo - 1 || start.getDate() !== d) {
     throw new Error(`Not a date: ${date} (use YYYY-MM-DD)`);
   }
-  return [start.getTime(), new Date(y, mo - 1, d + 1).getTime()];
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  return [start.getTime(), end.getTime()];
 }
 
 /** Shared filter semantics for lexical and semantic search paths. */

@@ -1,6 +1,12 @@
-import { createEmbeddingProvider, type EmbeddingProvider, SemanticIndex } from "./embeddings.js";
+import {
+  buildNotice,
+  createEmbeddingProvider,
+  type EmbeddingProvider,
+  EmbeddingsAddOnMissing,
+  SemanticIndex,
+} from "./embeddings.js";
 import type { Note } from "./types.js";
-import type { Vault } from "./vault.js";
+import { type Vault, warnOnce } from "./vault.js";
 
 /**
  * "What else in the vault matters for this note?" — deterministic graph/tag
@@ -127,7 +133,7 @@ export async function relatedNotes(
     try {
       const provider = opts.provider ?? (await createEmbeddingProvider(vault.config.embeddings));
       const index = new SemanticIndex(vault.dir, provider.id);
-      await index.ensure(vault.notes(true), provider);
+      await index.ensure(vault.notes(true), provider, buildNotice);
       const eligible = new Set(notes.map((n) => n.path));
       for (const { path: p, score } of index.similarTo(source.path, limit * 2, (p) =>
         eligible.has(p),
@@ -135,9 +141,13 @@ export async function relatedNotes(
         if (score < 0.45) continue; // below this, "similarity" is noise
         bump(p, WEIGHTS.semantic * score, `semantically similar (${score.toFixed(2)})`);
       }
-    } catch {
-      // Embeddings unavailable (dep missing, model not downloaded): the
-      // deterministic signals above still stand on their own.
+    } catch (err) {
+      // The deterministic signals above stand on their own. A missing add-on
+      // is expected; anything else (a broken install, no model) is a fault.
+      if (!(err instanceof EmbeddingsAddOnMissing)) {
+        const reason = err instanceof Error ? err.message : String(err);
+        warnOnce(`semantic similarity unavailable, using links and tags only: ${reason}`);
+      }
     }
   }
 

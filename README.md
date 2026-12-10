@@ -29,7 +29,7 @@ big-brain init ~/brain
 claude mcp add --scope user big-brain -- big-brain-mcp --vault ~/brain
 ```
 
-**Already use Obsidian?** big-brain reads an existing vault as is: no config file, no migration, and nothing is written until you ask for a change (`setup` writes nothing into it either). Add a `brain.config.json` later to map your folder names, one entry per folder (for example, `"folders": {"projects": "Projects", "inbox": "Inbox"}`), so projects and captures land where you keep them. See [docs/vault-spec.md](docs/vault-spec.md).
+**Already use Obsidian?** big-brain reads an existing vault as is: no config file, no migration, and none of your notes change until you ask (`setup` writes nothing into it either). Once semantic search's add-on is installed, searching keeps its index in a `.bigbrain/` cache folder that ignores itself in git. Add a `brain.config.json` later to map your folder names, one entry per folder (for example, `"folders": {"projects": "Projects", "inbox": "Inbox"}`), so projects and captures land where you keep them. See [docs/vault-spec.md](docs/vault-spec.md).
 
 ## What you get
 
@@ -58,6 +58,7 @@ The base install leaves out semantic search's add-on and its native dependencies
 
 ```bash
 npm install -g @jzhao234/big-brain @huggingface/transformers@^3.8.1
+big-brain index --vault ~/brain   # optional: build the index now rather than on the first search
 ```
 
 To work on big-brain itself, install from source instead: `git clone https://github.com/jzhao234/big-brain.git && cd big-brain && npm install && npm run build && npm link`. See [CONTRIBUTING.md](CONTRIBUTING.md).
