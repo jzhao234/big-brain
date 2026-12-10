@@ -49,6 +49,7 @@ import {
 import { defaultClaudeSkillsDir, installSkills } from "../core/skills.js";
 import { addTask, completeTask, listTasks, type TaskStatus, updateTask } from "../core/tasks.js";
 import type { TaskItem } from "../core/types.js";
+import { LOOKBACK_MS, plainText, stopHookDecision, unloggedWork } from "../core/unlogged.js";
 import { todayISO } from "../core/util.js";
 import { Vault } from "../core/vault.js";
 import { PACKAGE_NAME, VERSION } from "../core/version.js";
@@ -99,11 +100,11 @@ function parseLimit(value: string): number {
 const HOOK_STDIN_TIMEOUT_MS = 500;
 
 /**
- * The `cwd` field of the JSON a hook runner writes to stdin (Claude Code and
- * Codex both send one). Gives up quickly when stdin is a terminal, empty, or
- * never closes, since a session-start hook must not hang.
+ * The JSON object a hook runner writes to stdin (Claude Code and Codex both
+ * send one). Gives up quickly when stdin is a terminal, empty, or never
+ * closes, since a hook must not hang.
  */
-async function hookCwd(): Promise<string | undefined> {
+async function hookInput(): Promise<Record<string, unknown> | undefined> {
   if (process.stdin.isTTY) return undefined;
   const raw = await new Promise<string>((resolve) => {
     let data = "";
@@ -125,14 +126,19 @@ async function hookCwd(): Promise<string | undefined> {
   });
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && "cwd" in parsed) {
-      const cwd = (parsed as { cwd?: unknown }).cwd;
-      return typeof cwd === "string" && cwd !== "" ? cwd : undefined;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
     }
   } catch {
-    // not JSON: no cwd
+    // not JSON
   }
   return undefined;
+}
+
+/** The `cwd` field of the hook's input, if it sent one. */
+async function hookCwd(): Promise<string | undefined> {
+  const cwd = (await hookInput())?.cwd;
+  return typeof cwd === "string" && cwd !== "" ? cwd : undefined;
 }
 
 program
@@ -790,6 +796,67 @@ program
       console.log(hookOutput(format, result.text));
     } catch (err) {
       console.error(`big-brain context: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+program
+  .command("unlogged")
+  .description(
+    "commits in this repository that the vault hasn't recorded; --format claude runs as a Stop hook",
+  )
+  .option("--cwd <dir>", "repository directory (default: the current one)")
+  .option(
+    "--since <time>",
+    "only commits after this time, e.g. 2026-12-09T09:00 (default: the last day)",
+  )
+  .option(
+    "--format <format>",
+    "text, json, or claude (a Claude Code Stop hook that reminds the agent once per batch of commits)",
+    "text",
+  )
+  .action(async (opts: { cwd?: string; since?: string; format: string }) => {
+    if (opts.format === "claude") {
+      // A Stop hook must never break or stall the agent: any problem means
+      // "let it stop", reported on stderr only.
+      const decision = stopHookDecision((await hookInput()) ?? {}, openVault);
+      if (decision) console.log(decision);
+      return;
+    }
+    if (opts.format !== "text" && opts.format !== "json") {
+      fail(`Unknown --format ${opts.format} (want text, json or claude)`);
+    }
+    try {
+      const now = new Date();
+      const since = opts.since ? new Date(opts.since) : new Date(now.getTime() - LOOKBACK_MS);
+      if (Number.isNaN(since.getTime())) throw new Error(`Invalid --since: ${opts.since}`);
+      const work = unloggedWork(openVault(), { cwd: opts.cwd ?? process.cwd(), since, now });
+      if (opts.format === "json") {
+        console.log(
+          JSON.stringify(
+            work
+              ? { ...work, note: work.note?.path, owners: work.owners?.map((o) => o.path) }
+              : null,
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+      if (!work)
+        return console.log(
+          pc.dim("Nothing unlogged: no new commits since the record last changed."),
+        );
+      const where = work.note
+        ? `${work.note.title} (${work.note.path})`
+        : work.owners
+          ? `${work.daily} and the notes that list it (${work.owners.map((o) => o.path).join(", ")})`
+          : `${work.daily} (no owning note)`;
+      console.log(pc.bold(`${work.commits.length} commit(s) in ${work.repo} newer than ${where}:`));
+      for (const c of work.commits) {
+        console.log(`  ${pc.dim(c.hash.slice(0, 7))} ${plainText(c.subject)}`);
+      }
+    } catch (err) {
+      fail(err);
     }
   });
 
