@@ -1114,3 +1114,181 @@ describe("regressions found in the third review", () => {
     expect(readJson(path.join(home("claude"), "settings.json")).statusLine).toEqual(statusLine);
   });
 });
+
+describe("settings that change shape, and names that differ only by case", () => {
+  const claudeSettings = () => path.join(home("claude"), "settings.json");
+  const readSettings = () => JSON.parse(fs.readFileSync(claudeSettings(), "utf8"));
+  const statusLine = { type: "command", command: "x.sh" };
+
+  it("leaves an applied object whole when the vault turns it into a value, until --replace", () => {
+    profile("claude", "settings.json", JSON.stringify({ statusLine }));
+    installAgent(paths("claude"));
+    profile("claude", "settings.json", JSON.stringify({ statusLine: null }));
+    const report = installAgent(paths("claude"));
+    expect(report.settingsChanged).toBe(false);
+    expect(
+      report.settings
+        .filter((s) => s.action === "conflict")
+        .map((s) => s.id)
+        .sort(),
+    ).toEqual(['key:["statusLine","command"]', 'key:["statusLine","type"]', 'key:["statusLine"]']);
+    expect(
+      report.settings
+        .filter((s) => s.insideConflict)
+        .map((s) => s.id)
+        .sort(),
+    ).toEqual(['key:["statusLine","command"]', 'key:["statusLine","type"]']);
+    expect(readSettings()).toEqual({ statusLine });
+    expect(Object.keys(readState(paths("claude")).settings).sort()).toEqual([
+      'key:["statusLine","command"]',
+      'key:["statusLine","type"]',
+    ]);
+
+    installAgent(paths("claude"), { replace: true });
+    expect(readSettings()).toEqual({ statusLine: null });
+    expect(readState(paths("claude")).settings).toEqual({ 'key:["statusLine"]': null });
+    expect(installAgent(paths("claude")).settingsChanged).toBe(false);
+  });
+
+  it("keeps the unedited half of an object edited here when the vault turns it into a value", () => {
+    profile("claude", "settings.json", JSON.stringify({ statusLine }));
+    installAgent(paths("claude"));
+    write(claudeSettings(), JSON.stringify({ statusLine: { ...statusLine, command: "mine.sh" } }));
+    profile("claude", "settings.json", JSON.stringify({ statusLine: false }));
+    installAgent(paths("claude"));
+    expect(readSettings()).toEqual({ statusLine: { type: "command", command: "mine.sh" } });
+  });
+
+  it("turns a TOML table into a value with --replace, keeping the rest of the file", () => {
+    const config = path.join(home("codex"), "config.toml");
+    write(
+      config,
+      '# mine\nmodel = "m"\n\n[tui]\nstatus_line = ["model"]\n\n[tui.notices]\nshown = 1\n',
+    );
+    profile("codex", "config.toml", '[tui]\nstatus_line = ["model"]\n');
+    installAgent(paths("codex"));
+    profile("codex", "config.toml", "tui = false\n");
+
+    const report = installAgent(paths("codex"));
+    expect(report.settings.find((s) => s.id === 'key:["tui"]')?.action).toBe("conflict");
+    expect(report.settingsChanged).toBe(false);
+
+    installAgent(paths("codex"), { replace: true });
+    const text = fs.readFileSync(config, "utf8");
+    expect(parseToml(text)).toEqual({ model: "m", tui: false });
+    expect(text).toContain("# mine");
+    expect(installAgent(paths("codex")).settingsChanged).toBe(false);
+  });
+
+  it("keeps the record of a child deleted here while its object is in conflict", () => {
+    profile("claude", "settings.json", JSON.stringify({ statusLine }));
+    installAgent(paths("claude"));
+    write(claudeSettings(), JSON.stringify({ statusLine: { type: "command" } }));
+    profile("claude", "settings.json", JSON.stringify({ statusLine: null }));
+    installAgent(paths("claude"));
+    // The vault goes back to the object: the deletion made here still stands.
+    profile("claude", "settings.json", JSON.stringify({ statusLine }));
+    const report = installAgent(paths("claude"));
+    expect(readSettings()).toEqual({ statusLine: { type: "command" } });
+    expect(report.settings.find((s) => s.id === 'key:["statusLine","command"]')).toMatchObject({
+      action: "conflict",
+      deletedHere: true,
+    });
+  });
+
+  it("removes arrays of tables and quoted sections under a TOML table it replaces", () => {
+    const config = path.join(home("codex"), "config.toml");
+    write(
+      config,
+      'model = "m"\n\n[tui]\nstatus_line = ["model"]\n\n[[tui.notices]]\nid = 1\n\n[tui."odd.name"]\nx = 2\n\n[other]\nkeep = true\n',
+    );
+    profile("codex", "config.toml", "tui = false\n");
+    installAgent(paths("codex"), { replace: true });
+    expect(parseToml(fs.readFileSync(config, "utf8"))).toEqual({
+      model: "m",
+      tui: false,
+      other: { keep: true },
+    });
+  });
+
+  it("replaces a TOML table whose file uses Windows line endings", () => {
+    const config = path.join(home("codex"), "config.toml");
+    write(config, 'model = "m"\r\n\r\n[tui]\r\nstatus_line = ["model"]\r\n');
+    profile("codex", "config.toml", "tui = false\n");
+    installAgent(paths("codex"), { replace: true });
+    expect(parseToml(fs.readFileSync(config, "utf8"))).toEqual({ model: "m", tui: false });
+  });
+
+  it("never takes a bracketed line inside a value for a table it replaces", () => {
+    const config = path.join(home("codex"), "config.toml");
+    const other = { text: '["tui"]\n', grid: [["tui"]] };
+    write(
+      config,
+      "[other]\ntext = '''\n[\"tui\"]\n'''\ngrid = [\n[\"tui\"],\n]\n\n[tui]\nstatus_line = [\"model\"]\n",
+    );
+    profile("codex", "config.toml", "tui = false\n");
+    installAgent(paths("codex"), { replace: true });
+    expect(parseToml(fs.readFileSync(config, "utf8"))).toEqual({ other, tui: false });
+  });
+
+  it("replaces a TOML table whose managed keys include an array of tables", () => {
+    const config = path.join(home("codex"), "config.toml");
+    const managed = '[tui]\nstatus_line = ["model"]\n\n[[tui.notices]]\nid = 1\n';
+    write(config, `model = "m"\n\n${managed}`);
+    profile("codex", "config.toml", managed);
+    installAgent(paths("codex"));
+    expect(Object.keys(readState(paths("codex")).settings)).toContain('key:["tui","notices"]');
+    profile("codex", "config.toml", "tui = false\n");
+    installAgent(paths("codex"), { replace: true });
+    expect(parseToml(fs.readFileSync(config, "utf8"))).toEqual({ model: "m", tui: false });
+  });
+
+  it("refuses secret and database files in a skill whatever their case", () => {
+    const h = home("claude");
+    write(path.join(h, "skills/leaky/SKILL.md"), "x");
+    for (const name of [".ENV", "prod.ENV", ".Env.local", "cache.DB", "store.SQLite", "HISTORY"]) {
+      write(path.join(h, "skills/leaky", name), "secret");
+      expect(() => saveToProfile(paths("claude"), vaultDir, ["skills/leaky"], []), name).toThrow(
+        /secret, history/,
+      );
+      fs.rmSync(path.join(h, "skills/leaky", name));
+    }
+    expect(fs.existsSync(path.join(vaultDir, "agents/claude/skills/leaky"))).toBe(false);
+  });
+
+  it("refuses credentials, settings and history folders spelled with other capitals", () => {
+    const cases: Array<["claude" | "codex" | "agy", string, RegExp]> = [
+      ["claude", ".Credentials.json", /settings or credentials/],
+      ["claude", "Settings.json", /settings or credentials/],
+      ["claude", "SETTINGS.LOCAL.JSON", /settings or credentials/],
+      ["codex", "Auth.json", /settings or credentials/],
+      ["codex", "Config.toml", /settings or credentials/],
+      ["agy", "Mcp_config.json", /settings or credentials/],
+      ["claude", "Sessions/s.jsonl", /secret, history/],
+      ["claude", "Projects/p/log.jsonl", /secret, history/],
+      ["claude", "claude.md", /only by case; use CLAUDE\.md/],
+      ["codex", "Skills/mine/SKILL.md", /only by case; use skills/],
+    ];
+    for (const [agent, rel, msg] of cases) {
+      write(path.join(home(agent), rel), "{}");
+      expect(() => saveToProfile(paths(agent), vaultDir, [rel], []), `${agent} ${rel}`).toThrow(
+        msg,
+      );
+      expect(fs.lstatSync(path.join(home(agent), rel)).isSymbolicLink(), rel).toBe(false);
+    }
+    expect(fs.existsSync(path.join(vaultDir, "agents/claude/files"))).toBe(false);
+  });
+
+  it("refuses a vault file that would land on a reserved file or the instructions on a case-insensitive disk", () => {
+    for (const [rel, msg] of [
+      ["files/Settings.json", /settings or credentials/],
+      ["files/.CREDENTIALS.json", /settings or credentials/],
+      ["files/claude.md", /only by case/],
+      ["files/Skills/x/SKILL.md", /only by case/],
+    ] as const) {
+      const file = profile("claude", rel, "{}");
+      expect(() => installAgent(paths("claude"), { replace: true }), rel).toThrow(msg);
+      fs.rmSync(file);
+    }
+  });
+});

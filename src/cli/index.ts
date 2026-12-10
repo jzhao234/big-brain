@@ -1107,13 +1107,15 @@ function printAgentReport(report: InstallReport, verbose: boolean): number {
     const note =
       s.action === "conflict" && s.deletedHere
         ? " — removed here after big-brain set it (--replace adds it back)"
-        : s.action === "conflict"
-          ? " — set differently here (--replace takes the vault's value)"
-          : s.action === "edited-kept"
-            ? " — no longer in the vault, but edited here, so left as is"
-            : s.action === "forget"
-              ? " — no longer managed"
-              : "";
+        : s.action === "conflict" && s.insideConflict
+          ? " — left as is: the vault now sets the object around it to a single value"
+          : s.action === "conflict"
+            ? " — set differently here (--replace takes the vault's value)"
+            : s.action === "edited-kept"
+              ? " — no longer in the vault, but edited here, so left as is"
+              : s.action === "forget"
+                ? " — no longer managed"
+                : "";
     console.log(
       `  ${SETTING_MARKS[s.action] ?? " "} ${tilde(report.settingsFile ?? "settings")}: ${leafLabel(s.leaf)}${note}`,
     );
