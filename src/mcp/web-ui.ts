@@ -3,7 +3,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { localhostHostValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
 import express, { type NextFunction, type Request, type Response, type Router } from "express";
+import { runDoctorAsync } from "../core/doctor.js";
+import { isGitRepo } from "../core/git.js";
 import { buildGraph, noteView } from "../core/graph.js";
+import { noteDiff, noteHistory } from "../core/history.js";
+import type { DoctorFinding, Note } from "../core/types.js";
 import type { Vault } from "../core/vault.js";
 
 /**
@@ -32,6 +36,10 @@ const CSP = [
 ].join("; ");
 
 const SEARCH_LIMIT = 30;
+/** Commits listed in a note's history panel. */
+export const HISTORY_LIMIT = 30;
+/** Findings sent to the health panel (the total is sent too). */
+const HEALTH_LIMIT = 500;
 
 /** The package's `web/` folder (two levels up from dist/mcp or src/mcp). */
 export function webRoot(): string {
@@ -97,6 +105,83 @@ export function webUiRouter(vault: Vault, root = webRoot()): Router {
       return;
     }
     res.json(view);
+  });
+
+  /** The note at exactly `?path=`, or an error response and undefined. */
+  const exactNote = (req: Request, res: Response): Note | undefined => {
+    const notePath = req.query.path;
+    if (typeof notePath !== "string" || notePath === "") {
+      apiError(res, 400, "Pass the note's vault-relative path as ?path=");
+      return undefined;
+    }
+    vault.refresh();
+    const note = vault.notes(true).find((n) => n.path === notePath);
+    if (!note) apiError(res, 404, `No note at ${notePath}`);
+    return note;
+  };
+
+  // A note's commits, newest first: who changed it (the assistant, for
+  // writes made through one), when, and how. Read-only: nothing here reverts.
+  router.get("/api/history", (req: Request, res: Response) => {
+    const note = exactNote(req, res);
+    if (!note) return;
+    if (!isGitRepo(vault.dir)) {
+      res.json({ git: false, uncommitted: false, versions: [], limit: HISTORY_LIMIT });
+      return;
+    }
+    try {
+      // The note itself, not its path again: a lookup by name trims spaces
+      // and could land on another note.
+      const history = noteHistory(vault, note, HISTORY_LIMIT);
+      res.json({
+        git: true,
+        uncommitted: history.uncommitted,
+        versions: history.versions,
+        limit: HISTORY_LIMIT,
+      });
+    } catch (err) {
+      apiError(res, 500, err instanceof Error ? err.message : String(err));
+    }
+  });
+
+  // What one of those commits changed in the note.
+  router.get("/api/diff", (req: Request, res: Response) => {
+    const commit = req.query.commit;
+    if (typeof commit !== "string" || commit === "") {
+      apiError(res, 400, "Pass the commit hash as ?commit=");
+      return;
+    }
+    const note = exactNote(req, res);
+    if (!note) return;
+    try {
+      const diff = noteDiff(vault, note, { commit });
+      res.json({
+        commit: diff.version.commit,
+        diff: diff.diff,
+        truncated: diff.truncated,
+      });
+    } catch (err) {
+      // An unknown or malformed hash, or a vault outside git.
+      apiError(res, 400, err instanceof Error ? err.message : String(err));
+    }
+  });
+
+  // The vault's own checks, as `big-brain doctor` runs them.
+  // The vault checks, worst first. They take a second or more on a large
+  // vault: their git blames run without blocking other requests, and
+  // requests that arrive while a run is going share it.
+  let healthRun: Promise<DoctorFinding[]> | undefined;
+  router.get("/api/health", async (_req: Request, res: Response) => {
+    healthRun ??= (async () => {
+      vault.refresh();
+      return runDoctorAsync(vault);
+    })().finally(() => {
+      healthRun = undefined;
+    });
+    const findings = await healthRun;
+    const counts = { error: 0, warning: 0, info: 0 };
+    for (const f of findings) counts[f.severity]++;
+    res.json({ total: findings.length, counts, findings: findings.slice(0, HEALTH_LIMIT) });
   });
 
   router.get("/api/search", (req: Request, res: Response) => {

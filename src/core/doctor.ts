@@ -1,13 +1,49 @@
 import { noteRepos, sameRepo, summaryHeading } from "./context.js";
 import { ADDON_INSTALL, embeddingsAddOnInstalled } from "./embeddings.js";
-import { isGitRepo, lineChangeTimes, repoPrefix, uncommittedFiles } from "./git.js";
+import {
+  isGitRepo,
+  lineChangeTimes,
+  lineChangeTimesAsync,
+  repoPrefix,
+  uncommittedFiles,
+} from "./git.js";
 import { projectStatus } from "./projects.js";
 import type { DoctorFinding, Heading, Note } from "./types.js";
 import { fencedLines, nameKey, todayISO } from "./util.js";
 import { sameRank, type Vault } from "./vault.js";
 
 /** Lint the vault: broken links, duplicate names, stale projects, overdue tasks, hygiene. */
-export function runDoctor(vault: Vault): DoctorFinding[] {
+/** When each line of a note was last committed (ms), by `git blame`. */
+type LineTimes = (vaultDir: string, note: Note) => number[] | undefined;
+
+const blameNow: LineTimes = (vaultDir, note) => lineChangeTimes(vaultDir, note.path);
+
+/**
+ * runDoctor for a server: the one slow step, dating the lines of every note
+ * with a Summary and a Log (a `git blame` each), runs without blocking, a few
+ * at a time, so the server answers other requests meanwhile.
+ */
+export async function runDoctorAsync(vault: Vault): Promise<DoctorFinding[]> {
+  // Each note's line dates, with the version of the note they were taken for.
+  const dated = new Map<Note, number[] | undefined>();
+  if (isGitRepo(vault.dir)) {
+    const queue = vault
+      .notes(false)
+      .filter((n) => n.type !== "daily" && staleSummaryInput(n) !== undefined);
+    const worker = async () => {
+      for (let note = queue.shift(); note !== undefined; note = queue.shift()) {
+        dated.set(note, await lineChangeTimesAsync(vault.dir, note.path));
+      }
+    };
+    await Promise.all(Array.from({ length: 4 }, worker));
+  }
+  // A note written meanwhile (another request) is a new version: its old
+  // dates would not match its lines, and dating it now would block, so it
+  // waits for the next run.
+  return runDoctor(vault, (_dir, note) => dated.get(note));
+}
+
+export function runDoctor(vault: Vault, lineTimes: LineTimes = blameNow): DoctorFinding[] {
   const findings: DoctorFinding[] = [];
   const notes = vault.notes(true);
   const active = notes.filter((n) => !n.archived);
@@ -251,7 +287,7 @@ export function runDoctor(vault: Vault): DoctorFinding[] {
   if (isGitRepo(vault.dir)) {
     for (const note of active) {
       if (note.type === "daily") continue;
-      const finding = staleSummary(vault.dir, note);
+      const finding = staleSummary(vault.dir, note, lineTimes);
       if (finding) findings.push(finding);
     }
   }
@@ -353,20 +389,15 @@ const LIST_ITEM = new RegExp(`${LIST_ITEM_MARKER.source}\\S`);
  * lines, which are whatever the writer typed. A fix that only deletes Summary
  * lines leaves no trace in blame, so the finding stays until a line changes.
  */
-function staleSummary(vaultDir: string, note: Note): DoctorFinding | undefined {
-  const summary = summaryHeading(note);
-  const log = note.headings.find((h) => h.text.trim().toLowerCase() === "log");
-  if (!summary || !log) return undefined;
-  const lines = note.body.split("\n");
-  // Every Summary line counts, as session context shows them all; Log entries
-  // are list items outside code fences.
-  const fenced = fencedLines(lines);
-  const summaryLines = sectionRange(note, summary, lines.length).filter((i) => lines[i]!.trim());
-  const entries = sectionRange(note, log, lines.length).filter(
-    (i) => !fenced[i] && LIST_ITEM.test(lines[i]!),
-  );
-  if (summaryLines.length === 0 || entries.length === 0) return undefined;
-  const times = lineChangeTimes(vaultDir, note.path);
+function staleSummary(
+  vaultDir: string,
+  note: Note,
+  lineTimes: LineTimes,
+): DoctorFinding | undefined {
+  const input = staleSummaryInput(note);
+  if (!input) return undefined;
+  const { summary, lines, summaryLines, entries } = input;
+  const times = lineTimes(vaultDir, note);
   if (!times) return undefined;
   const at = (i: number): number | undefined => times[note.bodyLine + i];
   const summaryTimes = summaryLines.map(at);
@@ -388,6 +419,26 @@ function staleSummary(vaultDir: string, note: Note): DoctorFinding | undefined {
     message: `${summary.text.trim()} last changed ${changed}, and ${count} added after it (latest: "${quoted}"). Session context shows the ${summary.text.trim()}: update it, or refresh its as-of date if it still holds`,
     path: note.path,
   };
+}
+
+/**
+ * What the stale-summary check compares: the Summary's lines and the Log's
+ * entries. Undefined when the note has no such pair, so needs no blame.
+ */
+function staleSummaryInput(note: Note) {
+  const summary = summaryHeading(note);
+  const log = note.headings.find((h) => h.text.trim().toLowerCase() === "log");
+  if (!summary || !log) return undefined;
+  const lines = note.body.split("\n");
+  // Every Summary line counts, as session context shows them all; Log entries
+  // are list items outside code fences.
+  const fenced = fencedLines(lines);
+  const summaryLines = sectionRange(note, summary, lines.length).filter((i) => lines[i]!.trim());
+  const entries = sectionRange(note, log, lines.length).filter(
+    (i) => !fenced[i] && LIST_ITEM.test(lines[i]!),
+  );
+  if (summaryLines.length === 0 || entries.length === 0) return undefined;
+  return { summary, lines, summaryLines, entries };
 }
 
 /** Body line indexes inside a heading's section, up to the next heading of the same or higher level. */

@@ -3,10 +3,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runDoctor } from "../src/core/doctor.js";
+import { runDoctor, runDoctorAsync } from "../src/core/doctor.js";
+import * as gitModule from "../src/core/git.js";
 import { createProject } from "../src/core/projects.js";
 import { initVault } from "../src/core/scaffold.js";
 import { Vault } from "../src/core/vault.js";
+
+// The real git helpers, observable: one test edits notes while a blame runs.
+vi.mock("../src/core/git.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../src/core/git.js")>();
+  return {
+    ...real,
+    lineChangeTimes: vi.fn(real.lineChangeTimes),
+    lineChangeTimesAsync: vi.fn(real.lineChangeTimesAsync),
+  };
+});
 
 let dir: string;
 let vault: Vault;
@@ -240,6 +251,45 @@ describe("stale-summary", () => {
           'Summary last changed 2026-01-05, and 1 Log entry was added after it (latest: "2026-01-07: shipped v1"). Session context shows the Summary: update it, or refresh its as-of date if it still holds',
       },
     ]);
+  });
+
+  it("gives the same findings without blocking, from runDoctorAsync", async () => {
+    vault.appendToNote("Proj", "- 2026-01-07: shipped v1", "Log");
+    commit("2026-01-07T12:00:00");
+    vault.refresh();
+    // A callback queued now runs before the result only if the blames
+    // really waited on git instead of holding the event loop.
+    let other = false;
+    setImmediate(() => {
+      other = true;
+    });
+    const found = await runDoctorAsync(vault);
+    expect(other).toBe(true);
+    expect(found).toEqual(runDoctor(vault));
+    expect(found.some((f) => f.rule === "stale-summary")).toBe(true);
+  });
+
+  it("never dates a note by an older version's lines, nor blocks to date one", async () => {
+    vault.appendToNote("Proj", "- 2026-01-07: shipped v1", "Log");
+    commit("2026-01-07T12:00:00");
+    vault.refresh();
+    const real = (await vi.importActual<typeof import("../src/core/git.js")>("../src/core/git.js"))
+      .lineChangeTimesAsync;
+    vi.mocked(gitModule.lineChangeTimesAsync).mockImplementationOnce(async (d, p) => {
+      const times = await real(d, p);
+      // Meanwhile another request fixes the Summary and adds a note with
+      // a Summary and a Log of its own.
+      vault.editNote("Proj", "State: building.", "State: v1 shipped.");
+      vault.createNote({
+        title: "Fresh",
+        body: "## Summary\n\nNew.\n\n## Log\n\n- 2026-01-08: x\n",
+      });
+      return times;
+    });
+    vi.mocked(gitModule.lineChangeTimes).mockClear();
+    const found = await runDoctorAsync(vault);
+    expect(found.filter((f) => f.rule === "stale-summary")).toEqual([]);
+    expect(gitModule.lineChangeTimes).not.toHaveBeenCalled();
   });
 
   it("clears once the Summary changes", () => {

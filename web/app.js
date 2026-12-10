@@ -23,6 +23,14 @@ import { parseMarkdown, plainText } from "./markdown.js";
  * @typedef {GraphNode & { x: number, y: number, vx: number, vy: number,
  *   fx?: number | null, fy?: number | null, degree: number }} VNode
  * @typedef {"folder" | "area" | "type"} GroupBy
+ * @typedef {{ commit: string, date: string, author: string, committer: string, message: string,
+ *   change: string, path: string, previousPath?: string }} NoteVersion
+ * @typedef {{ git: boolean, uncommitted: boolean, versions: NoteVersion[], limit: number }} HistoryView
+ * @typedef {{ commit: string, diff: string, truncated: boolean }} DiffView
+ * @typedef {{ severity: "error" | "warning" | "info", rule: string, message: string,
+ *   path?: string }} Finding
+ * @typedef {{ total: number, counts: Record<Finding["severity"], number>,
+ *   findings: Finding[] }} HealthView
  */
 
 const PALETTE_SIZE = 10;
@@ -62,6 +70,18 @@ function el(tag, props = {}, children = []) {
     node.append(typeof child === "string" ? document.createTextNode(child) : child);
   }
   return node;
+}
+
+/**
+ * The children given, leaving out those that are false, null or undefined
+ * (`cond && el(...)`), for replaceChildren.
+ * @param {(Node | string | null | undefined | false)[]} children
+ * @returns {(Node | string)[]}
+ */
+function present(...children) {
+  return children.filter(
+    /** @returns {c is Node | string} */ (c) => c !== null && c !== undefined && c !== false,
+  );
 }
 
 /* ------------------------------------------------------------------ state */
@@ -114,6 +134,10 @@ const state = {
   noteRequest: 0,
   graphRequest: 0,
   searchRequest: 0,
+  /** The vault checks, asked for once per load of the graph. @type {Promise<HealthView> | null} */
+  health: null,
+  /** Health groups the reader opened or closed, kept across re-renders. @type {Map<string, boolean>} */
+  healthOpen: new Map(),
 };
 
 function loadPrefs() {
@@ -1819,6 +1843,10 @@ function renderNote(note) {
     className: "section-title",
     text: `Links (${resolved.length}${broken.length ? `, ${broken.length} broken` : ""})`,
   });
+  const historyTitle = el("h2", { className: "section-title", text: "History" });
+  const historyBody = el("div", { className: "history" }, [
+    el("p", { className: "empty", text: "Loading its commits…" }),
+  ]);
   /**
    * @param {string} label
    * @param {HTMLElement} target
@@ -1828,6 +1856,7 @@ function renderNote(note) {
     button.addEventListener("click", () => target.scrollIntoView({ block: "start" }));
     return button;
   };
+  const historyJump = jump("history", historyTitle);
   host.replaceChildren(
     el("div", { className: "note-head" }, [el("h1", { text: note.title }), close]),
     el("div", { className: "path", text: note.path }),
@@ -1838,6 +1867,8 @@ function renderNote(note) {
       ),
       " · ",
       jump(`${resolved.length} link${resolved.length === 1 ? "" : "s"}`, linksTitle),
+      " · ",
+      historyJump,
     ]),
     el("div", { className: "chips" }, chips),
     el("div", { className: "note-actions" }, [focusButton, localButton]),
@@ -1882,12 +1913,409 @@ function renderNote(note) {
           ),
         )
       : el("p", { className: "empty", text: "This note links to nothing." }),
+    historyTitle,
+    historyBody,
     el("p", {
       className: "modified",
       text: `Modified ${new Date(note.modified).toLocaleString()}`,
     }),
   );
   host.scrollTop = 0;
+  void loadHistory(note.path, historyTitle, historyBody, historyJump);
+}
+
+/** What a commit did to the note, in words. */
+const CHANGE_WORDS = /** @type {Record<string, string>} */ ({
+  A: "created",
+  M: "edited",
+  R: "moved",
+  C: "copied",
+  D: "deleted",
+  T: "changed type",
+});
+
+/** big-brain's own commit messages ("big-brain: append notes/X.md"), in words. */
+const OPERATION_WORDS = /** @type {Record<string, string>} */ ({
+  append: "appended",
+  edit: "edited",
+  rewrite: "rewrote",
+  "update frontmatter": "updated properties",
+  "complete task in": "completed a task",
+  "update task in": "updated a task",
+  create: "created",
+  archive: "archived",
+  revert: "reverted",
+});
+
+/**
+ * Fill the note panel's History section: the note's commits, newest first,
+ * each opening to what it changed. Read-only: there is nothing to revert here.
+ * @param {string} path
+ * @param {HTMLElement} title
+ * @param {HTMLElement} host
+ * @param {HTMLButtonElement} jumpButton
+ */
+async function loadHistory(path, title, host, jumpButton) {
+  const request = state.noteRequest;
+  /** @type {HistoryView} */
+  let history;
+  try {
+    history = await api(`api/history?path=${encodeURIComponent(path)}`);
+  } catch (error) {
+    if (request !== state.noteRequest) return;
+    if (error instanceof SignInError) showError(error);
+    host.replaceChildren(
+      el("p", { className: "empty", text: error instanceof Error ? error.message : String(error) }),
+    );
+    return;
+  }
+  // Another note is open by now.
+  if (request !== state.noteRequest) return;
+  if (!history.git) {
+    host.replaceChildren(
+      el("p", { className: "empty", text: "The vault isn't in git, so there is no history." }),
+    );
+    return;
+  }
+  const count = `${history.versions.length}${history.versions.length >= history.limit ? "+" : ""}`;
+  title.textContent = `History (${count})`;
+  jumpButton.textContent = `history (${count})`;
+  host.replaceChildren(
+    ...present(
+      history.uncommitted &&
+        el("p", {
+          className: "history-note",
+          text: "Changed since its last commit: the newest edit isn't listed yet.",
+        }),
+      history.versions.length > 0
+        ? el(
+            "ol",
+            // list-style: none drops the list from VoiceOver unless the role says so.
+            { className: "history-list", attrs: { role: "list" } },
+            history.versions.map((v) => historyRow(path, v)),
+          )
+        : el("p", { className: "empty", text: "No commits yet." }),
+      history.versions.length >= history.limit &&
+        el("p", { className: "empty" }, [
+          `The ${history.limit} most recent. `,
+          el("code", { text: "big-brain history" }),
+          " lists older ones.",
+        ]),
+    ),
+  );
+}
+
+/**
+ * What a commit did, in words, and its message when that says more:
+ * big-brain's own messages ("big-brain: append notes/X.md") only repeat the
+ * note's path, so they become the action ("appended").
+ * @param {NoteVersion} v
+ */
+function describeCommit(v) {
+  let action = CHANGE_WORDS[v.change.charAt(0)] ?? v.change;
+  let message = v.message;
+  if (v.change === "R" && v.previousPath) {
+    const same = folderOf(v.previousPath) === folderOf(v.path);
+    action = same
+      ? `renamed from ${v.previousPath.slice(v.previousPath.lastIndexOf("/") + 1).replace(/\.md$/i, "")}`
+      : `moved from ${folderOf(v.previousPath) || "the top folder"}`;
+  }
+  const own = /^big-brain: (.+)$/.exec(v.message)?.[1];
+  for (const path of own ? [v.path, v.previousPath] : []) {
+    const at = path ? (own?.indexOf(` ${path}`) ?? -1) : -1;
+    if (!path || !own || at <= 0) continue;
+    const operation = own.slice(0, at);
+    // What follows the path: " to abc1234" for a revert.
+    const rest = own.slice(at + 1 + path.length);
+    const words = OPERATION_WORDS[operation] ?? operation;
+    action =
+      operation === "archive" || v.change !== "R" ? `${words}${rest}` : `${words}, ${action}`;
+    message = "";
+    break;
+  }
+  return { action, message };
+}
+
+let historyRows = 0;
+
+/**
+ * One commit in a note's history, opening to its diff.
+ * @param {string} path
+ * @param {NoteVersion} v
+ */
+function historyRow(path, v) {
+  // Writes made through an assistant are committed as the assistant, on the
+  // owner's behalf: show who made the change.
+  const who = v.committer && v.committer !== v.author ? v.committer : v.author;
+  const when = new Date(v.date);
+  const { action, message } = describeCommit(v);
+  const diffId = `history-diff-${++historyRows}`;
+  const summary = el(
+    "summary",
+    {
+      className: "history-row",
+      title: `${v.commit}\n${who === v.author ? v.author : `${who} for ${v.author}`}\n${when.toLocaleString()}`,
+      attrs: { "aria-controls": diffId },
+    },
+    // The spaces keep the parts apart when read aloud; the grid ignores them.
+    [
+      el("span", { className: "history-when", text: shortDate(when) }),
+      " ",
+      el("span", { className: "history-who", text: who }),
+      " ",
+      el("span", { className: `history-change change-${v.change.charAt(0)}`, text: action }),
+      message && " ",
+      message && el("span", { className: "history-msg", text: message }),
+    ],
+  );
+  const diff = el("div", { className: "history-diff", attrs: { id: diffId } });
+  // The hash and exact time, readable and copyable on touch and keyboard
+  // too (for big-brain revert), not only in the tooltip.
+  const meta = el("p", { className: "history-meta" }, [
+    el("code", { text: v.commit.slice(0, 7) }),
+    ` · ${when.toLocaleString()} · ${who === v.author ? who : `${who} for ${v.author}`}`,
+  ]);
+  const item = el("details", { className: "history-item" }, [summary, diff]);
+  let loaded = false;
+  item.addEventListener("toggle", async () => {
+    if (!item.open || loaded) return;
+    loaded = true;
+    diff.replaceChildren(meta, el("p", { className: "empty", text: "Loading the change…" }));
+    try {
+      /** @type {DiffView} */
+      const d = await api(
+        `api/diff?path=${encodeURIComponent(path)}&commit=${encodeURIComponent(v.commit)}`,
+      );
+      const hide = el("button", {
+        className: "history-hide",
+        text: "Hide this change",
+        attrs: { type: "button" },
+      });
+      hide.addEventListener("click", () => {
+        item.open = false;
+        summary.scrollIntoView({ block: "nearest" });
+        summary.focus();
+      });
+      const { body, actions } = renderDiff(d);
+      diff.replaceChildren(
+        meta,
+        body,
+        el("div", { className: "diff-actions" }, [...actions, hide]),
+      );
+    } catch (error) {
+      loaded = false;
+      if (error instanceof SignInError) showError(error);
+      diff.replaceChildren(
+        meta,
+        el("p", {
+          className: "empty",
+          text: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    }
+  });
+  return el("li", {}, [item]);
+}
+
+/**
+ * A diff as lines marked added, removed or unchanged, from its first hunk on
+ * (the file headers repeat what the row already says). A removed line
+ * followed by its replacement marks the words that changed: notes are prose,
+ * and a paragraph is one long line.
+ * @param {DiffView} d
+ * @returns {{ body: HTMLElement, actions: HTMLElement[] }}
+ */
+function renderDiff(d) {
+  const lines = d.diff.replace(/\n$/, "").split("\n");
+  const start = lines.findIndex((l) => l.startsWith("@@"));
+  const body = start === -1 ? [] : lines.slice(start);
+  if (body.length === 0) {
+    return {
+      body: el("p", { className: "empty", text: "No text changes (a move, or a binary file)." }),
+      actions: [],
+    };
+  }
+  /** @type {Node[]} */
+  const out = [];
+  let longContext = false;
+  for (let i = 0; i < body.length; i++) {
+    const line = body[i] ?? "";
+    if (line.startsWith("@@")) {
+      const at = /\+(\d+)/.exec(line)?.[1];
+      out.push(el("span", { className: "diff-hunk", text: at ? `line ${at}` : "⋯" }));
+      continue;
+    }
+    if (line.startsWith("-")) {
+      // A run of removed lines, then the run of lines that replaced them.
+      let end = i;
+      while (body[end]?.startsWith("-")) end++;
+      let addEnd = end;
+      while (body[addEnd]?.startsWith("+")) addEnd++;
+      const removed = body.slice(i, end).map((r) => r.slice(1));
+      const added = body.slice(end, addEnd).map((a) => a.slice(1));
+      /** @type {(ReturnType<typeof wordDiff> | undefined)[]} */
+      const before = [];
+      /** @type {(ReturnType<typeof wordDiff> | undefined)[]} */
+      const after = [];
+      // Pair a removed line with a later added line only when they share
+      // most of their words: a new bullet above an edited paragraph is not
+      // that paragraph's replacement.
+      let next = 0;
+      removed.forEach((r, k) => {
+        for (let c = next; c < Math.min(added.length, next + 5); c++) {
+          const words = wordDiff(r, added[c] ?? "");
+          if (words.similarity >= 0.5) {
+            before[k] = words;
+            after[c] = words;
+            next = c + 1;
+            break;
+          }
+        }
+      });
+      removed.forEach((r, k) => {
+        out.push(diffLine("del", "-", before[k]?.before ?? [r]));
+      });
+      added.forEach((a, k) => {
+        out.push(diffLine("add", "+", after[k]?.after ?? [a]));
+      });
+      i = addEnd - 1;
+      continue;
+    }
+    const kind = line.startsWith("+") ? "add" : line.startsWith("\\") ? "meta" : "ctx";
+    // Two wrapped lines hold about 80 characters on a phone.
+    if (kind === "ctx" && line.length > 80) longContext = true;
+    out.push(el("span", { className: `diff-${kind}`, text: line }));
+  }
+  const pre = el("pre", { className: "diff" }, out);
+  /** @type {HTMLElement[]} */
+  const actions = [];
+  if (longContext) {
+    // Unchanged lines show their start; the reader can ask for all of them.
+    const more = el("button", {
+      className: "diff-more",
+      text: "Show unchanged lines in full",
+      attrs: { type: "button" },
+    });
+    more.addEventListener("click", () => {
+      pre.classList.add("diff-full");
+      more.remove();
+    });
+    actions.push(more);
+  }
+  if (!d.truncated) return { body: pre, actions };
+  return {
+    body: el("div", {}, [
+      pre,
+      el("p", { className: "empty", text: "Cut short: the change is too long to show in full." }),
+    ]),
+    actions,
+  };
+}
+
+/**
+ * One added or removed line, its changed words marked.
+ * @param {"add" | "del"} kind
+ * @param {string} sign
+ * @param {(string | { changed: string })[]} parts
+ */
+function diffLine(kind, sign, parts) {
+  return el("span", { className: `diff-${kind}` }, [
+    sign,
+    ...parts.map((part) =>
+      typeof part === "string" ? part : el(kind === "add" ? "ins" : "del", { text: part.changed }),
+    ),
+  ]);
+}
+
+/**
+ * The words that differ between a line and its replacement, by the longest
+ * common run of words. Long lines fall back to the common start and end.
+ * @param {string} a
+ * @param {string} b
+ * @returns {{ before: (string | { changed: string })[], after: (string | { changed: string })[],
+ *   similarity: number }}
+ */
+function wordDiff(a, b) {
+  const x = a.match(/\s+|[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]/gu) ?? [];
+  const y = b.match(/\s+|[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]/gu) ?? [];
+  /** @type {boolean[]} */
+  const keepX = new Array(x.length).fill(false);
+  /** @type {boolean[]} */
+  const keepY = new Array(y.length).fill(false);
+  if (x.length * y.length <= 250_000) {
+    // Longest common subsequence, filled from the end.
+    const width = y.length + 1;
+    const table = new Uint16Array((x.length + 1) * width);
+    for (let i = x.length - 1; i >= 0; i--) {
+      for (let j = y.length - 1; j >= 0; j--) {
+        table[i * width + j] =
+          x[i] === y[j]
+            ? (table[(i + 1) * width + j + 1] ?? 0) + 1
+            : Math.max(table[(i + 1) * width + j] ?? 0, table[i * width + j + 1] ?? 0);
+      }
+    }
+    for (let i = 0, j = 0; i < x.length && j < y.length; ) {
+      if (x[i] === y[j]) {
+        keepX[i++] = true;
+        keepY[j++] = true;
+      } else if ((table[(i + 1) * width + j] ?? 0) >= (table[i * width + j + 1] ?? 0)) i++;
+      else j++;
+    }
+  } else {
+    let head = 0;
+    while (head < x.length && head < y.length && x[head] === y[head]) {
+      keepX[head] = keepY[head] = true;
+      head++;
+    }
+    for (
+      let i = x.length - 1, j = y.length - 1;
+      i >= head && j >= head && x[i] === y[j];
+      i--, j--
+    ) {
+      keepX[i] = keepY[j] = true;
+    }
+  }
+  /**
+   * @param {string[]} words
+   * @param {boolean[]} keep
+   */
+  const runs = (words, keep) => {
+    /** @type {(string | { changed: string })[]} */
+    const parts = [];
+    words.forEach((word, i) => {
+      const last = parts[parts.length - 1];
+      // A space between two changed words is part of the change.
+      const between = i > 0 && i < words.length - 1 && !keep[i - 1] && !keep[i + 1];
+      const changed = !keep[i] || (between && /^\s+$/.test(word));
+      if (changed) {
+        if (last && typeof last !== "string") last.changed += word;
+        else parts.push({ changed: word });
+      } else if (typeof last === "string") parts[parts.length - 1] = last + word;
+      else parts.push(word);
+    });
+    return parts;
+  };
+  // The share of characters the two lines have in common.
+  const common = x.reduce((n, word, i) => n + (keepX[i] ? word.length : 0), 0);
+  const similarity = common / Math.max(1, a.length, b.length);
+  return { before: runs(x, keepX), after: runs(y, keepY), similarity };
+}
+
+/**
+ * A date the way a list shows it: the time today, the day this year, else the full date.
+ * @param {Date} when
+ */
+function shortDate(when) {
+  const now = new Date();
+  if (when.toDateString() === now.toDateString()) {
+    return when.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  }
+  return when.toLocaleDateString(
+    undefined,
+    when.getFullYear() === now.getFullYear()
+      ? { month: "short", day: "numeric" }
+      : { year: "2-digit", month: "numeric", day: "numeric" },
+  );
 }
 
 /** What the note panel shows before a note is open: the vault at a glance. */
@@ -1900,10 +2328,8 @@ function renderOverview() {
     .filter((h) => h.links > 0)
     .sort((a, b) => b.links - a.links || a.node.title.localeCompare(b.node.title))
     .slice(0, 8);
-  const broken = live.reduce((sum, n) => sum + n.unresolved, 0);
   const liveIds = new Set(live.map((n) => n.id));
   const liveLinks = graph.links.filter((l) => liveIds.has(l.source) && liveIds.has(l.target));
-  const unlinked = live.filter((n) => (state.adjacency.get(n.id)?.size ?? 0) === 0).length;
   const tips = [
     "Scroll or pinch to zoom; drag the background to pan, or a dot to move it. Tap the background to let go of a note.",
     "Click a dot or a name in the folder list to read the note here. Its links are solid lines; notes that link to it are dashed.",
@@ -1911,6 +2337,10 @@ function renderOverview() {
     "Select a group in the legend to highlight it.",
     "Matrix counts the links between folders.",
   ];
+  const healthBody = el("div", { className: "health" }, [
+    el("p", { className: "empty", text: "Running the vault checks…" }),
+  ]);
+  void loadHealth(healthBody);
   byId("note").replaceChildren(
     el("h1", { text: graph.name || "Big Brain" }),
     el("p", {
@@ -1931,15 +2361,203 @@ function renderOverview() {
         )
       : el("p", { className: "empty", text: "No links yet." }),
     el("h2", { className: "section-title", text: "Health" }),
-    el("ul", { className: "link-list" }, [
-      el("li", { text: `${broken} broken wikilink${broken === 1 ? "" : "s"}` }),
-      el("li", { text: `${unlinked} note${unlinked === 1 ? "" : "s"} with no links either way` }),
-    ]),
+    healthBody,
     el("h2", { className: "section-title", text: "Tips" }),
     el(
       "ul",
       { className: "tips" },
       tips.map((tip) => el("li", { text: tip })),
+    ),
+  );
+}
+
+const SEVERITY_ORDER = /** @type {Record<string, number>} */ ({ error: 0, warning: 1, info: 2 });
+
+/** Doctor's rules, in words (the rule's id stays in the tooltip). */
+const RULE_NAMES = /** @type {Record<string, string>} */ ({
+  "ambiguous-link": "Links that could mean several notes",
+  "bad-frontmatter": "Properties that can't be read",
+  "bloated-note": "Very long notes",
+  "broken-link": "Links to missing notes",
+  "duplicate-heading": "Repeated headings",
+  "duplicate-name": "Names shared by several notes",
+  "inbox-pileup": "Inbox piling up",
+  "orphan-note": "Notes nothing links to",
+  "overdue-task": "Overdue tasks",
+  "possible-duplicate": "Possible duplicate notes",
+  "semantic-search-off": "Semantic search",
+  "shared-repo": "Repositories claimed by several notes",
+  "stale-project": "Projects gone quiet",
+  "stale-summary": "Summaries behind their Log",
+  "uncommitted-changes": "Changes not committed",
+});
+
+/**
+ * A finding's message, shorter where the group already says it.
+ * @param {Finding} f
+ */
+function findingText(f) {
+  if (f.rule === "overdue-task")
+    return f.message.replace(/^Overdue task \(due ([^)]+)\): /, "due $1: ");
+  return f.message;
+}
+
+/**
+ * Text with every vault path in it made a link to its note.
+ * @param {string} text
+ * @returns {(Node | string)[]}
+ */
+function linkPaths(text) {
+  if (!text.includes(".md")) return [text];
+  /** @type {(Node | string)[]} */
+  const parts = [];
+  let from = 0;
+  // Each ".md" ends a path if some note's path ends there; the longest wins.
+  for (let end = text.indexOf(".md", from); end !== -1; end = text.indexOf(".md", end + 3)) {
+    const stop = end + 3;
+    let start = -1;
+    for (let i = Math.max(from, stop - 400); i < stop; i++) {
+      // Not the tail of a longer path: "old-notes/Plan.md" is not notes/Plan.md.
+      const boundary = i === 0 || /[\s(,:;"'[]/.test(text.charAt(i - 1));
+      if (boundary && state.nodes.has(text.slice(i, stop))) {
+        start = i;
+        break;
+      }
+    }
+    if (start === -1) continue;
+    const path = text.slice(start, stop);
+    if (start > from) parts.push(text.slice(from, start));
+    parts.push(noteLink(path, path));
+    from = stop;
+  }
+  if (from < text.length) parts.push(text.slice(from));
+  return parts;
+}
+
+/**
+ * Fill the overview's Health section with the vault checks (`big-brain
+ * doctor`): problems first, each rule a group of its notes; suggestions
+ * (info) folded away below them.
+ * @param {HTMLElement} host
+ */
+async function loadHealth(host) {
+  /** @type {HealthView} */
+  let health;
+  try {
+    state.health ??= api("api/health");
+    health = await state.health;
+  } catch (error) {
+    state.health = null;
+    if (!host.isConnected) return;
+    if (error instanceof SignInError) showError(error);
+    host.replaceChildren(
+      el("p", { className: "empty", text: error instanceof Error ? error.message : String(error) }),
+    );
+    return;
+  }
+  // The overview was replaced (a note opened) while the checks ran.
+  if (!host.isConnected) return;
+  if (health.total === 0) {
+    host.replaceChildren(el("p", { className: "empty", text: "Every check passes." }));
+    return;
+  }
+  /** @type {Map<string, Finding[]>} */
+  const byRule = new Map();
+  for (const f of health.findings) {
+    const list = byRule.get(f.rule) ?? [];
+    list.push(f);
+    byRule.set(f.rule, list);
+  }
+  /** @param {number} n @param {string} severity */
+  const counted = (n, severity) =>
+    `${n} ${severity === "info" ? "suggestion" : severity}${n === 1 ? "" : "s"}`;
+  const summary = /** @type {const} */ (["error", "warning", "info"])
+    .filter((sev) => health.counts[sev] > 0)
+    .map((sev) => counted(health.counts[sev], sev))
+    .join(" · ");
+  const groups = [...byRule.entries()].sort(
+    ([, a], [, b]) =>
+      (SEVERITY_ORDER[a[0]?.severity ?? "info"] ?? 2) -
+        (SEVERITY_ORDER[b[0]?.severity ?? "info"] ?? 2) || b.length - a.length,
+  );
+  /**
+   * A group that remembers whether the reader opened or closed it.
+   * @param {string} key
+   * @param {boolean} openByDefault
+   * @param {string} className
+   * @param {(Node | string)[]} head
+   * @param {Node[]} body
+   */
+  const group = (key, openByDefault, className, head, body) => {
+    const details = el("details", { className }, [el("summary", {}, head), ...body]);
+    details.open = state.healthOpen.get(key) ?? openByDefault;
+    details.addEventListener("toggle", () => state.healthOpen.set(key, details.open));
+    return details;
+  };
+  const ruleGroup = (/** @type {[string, Finding[]]} */ [rule, findings]) => {
+    const severity = findings[0]?.severity ?? "info";
+    // One entry per note: a note with three overdue tasks is listed once.
+    /** @type {Map<string, Finding[]>} */
+    const byPath = new Map();
+    // A finding with no note (a name two notes share) stands alone.
+    findings.forEach((f, i) => {
+      const key = f.path ?? `\u0000${i}`;
+      byPath.set(key, [...(byPath.get(key) ?? []), f]);
+    });
+    const items = [...byPath.values()].map((list) => {
+      const path = list[0]?.path ?? "";
+      const node = path ? state.nodes.get(path) : undefined;
+      // stale-summary names the section it means: jump straight to it.
+      const heading =
+        rule === "stale-summary"
+          ? /^(.+?) last changed /.exec(list[0]?.message ?? "")?.[1]
+          : undefined;
+      const messages = list.map((f) =>
+        el("span", { className: "health-message" }, linkPaths(findingText(f))),
+      );
+      return el("li", {}, [
+        node
+          ? noteLink(path, node.title, heading)
+          : path && el("span", { className: "where", text: path }),
+        ...messages,
+      ]);
+    });
+    return group(
+      rule,
+      severity !== "info",
+      `health-rule sev-${severity}`,
+      [
+        el("span", { className: "health-rule-name", text: RULE_NAMES[rule] ?? rule, title: rule }),
+        " ",
+        el("span", { className: "where", text: counted(findings.length, severity) }),
+      ],
+      [el("ul", { className: "link-list" }, items)],
+    );
+  };
+  const problems = groups.filter(([, f]) => f[0]?.severity !== "info");
+  const suggestions = groups.filter(([, f]) => f[0]?.severity === "info");
+  host.replaceChildren(
+    ...present(
+      el("p", { className: "health-summary", text: summary }),
+      ...problems.map(ruleGroup),
+      suggestions.length > 0 &&
+        group(
+          "(suggestions)",
+          problems.length === 0,
+          "health-suggestions",
+          [
+            el("span", { className: "health-rule-name", text: "Suggestions" }),
+            " ",
+            el("span", { className: "where", text: counted(health.counts.info, "info") }),
+          ],
+          suggestions.map(ruleGroup),
+        ),
+      health.total > health.findings.length &&
+        el("p", { className: "empty" }, [
+          `Showing ${health.findings.length} of ${health.total}. `,
+          el("code", { text: "big-brain doctor" }),
+          " lists them all.",
+        ]),
     ),
   );
 }
@@ -2206,6 +2824,8 @@ async function loadGraph(options = {}) {
       state.adjacency.get(link.target)?.add(link.source);
     }
     state.searchKey = new Map(graph.nodes.map((n) => [n.id, searchKeyOf(n)]));
+    // Reloading the graph runs the vault checks again too.
+    state.health = null;
     // The open note may have been deleted or moved since: check, then close it
     // rather than show a ghost.
     if (state.selected && !state.nodes.has(state.selected)) void closeIfGone(state.selected);
@@ -2223,7 +2843,9 @@ async function loadGraph(options = {}) {
     renderGraph(options);
     renderTree();
     markTreeSelection();
-    if (!state.selected) renderOverview();
+    // A link to a note opens that note next: skip the overview (and its
+    // vault checks) it would replace at once.
+    if (!state.selected && !location.hash.startsWith("#note=")) renderOverview();
     hideError();
   } catch (error) {
     if (request !== state.graphRequest) return;

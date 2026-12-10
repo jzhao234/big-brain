@@ -1415,3 +1415,271 @@ a:hover {
     display: none;
   }
 }
+
+/* Note history: its commits, each opening to what it changed. */
+
+.history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+/* Fixed columns, so dates, names and actions line up from row to row. */
+.history-row {
+  display: grid;
+  grid-template-columns: 1em 4.5em minmax(0, 8.5em) minmax(0, 1fr);
+  gap: 0 8px;
+  align-items: baseline;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.history-row::-webkit-details-marker {
+  display: none;
+}
+
+.history-row::before {
+  /* Decoration: the disclosure state is already announced. */
+  content: "▸" / "";
+  color: var(--faint);
+  transition: transform 0.15s;
+}
+
+.history-item[open] > .history-row::before {
+  transform: rotate(90deg);
+}
+
+.history-list li:first-child .history-row {
+  border-top: 0;
+}
+
+.history-row:hover .history-msg,
+.history-row:focus-visible .history-msg {
+  color: var(--text);
+}
+
+.history-when {
+  color: var(--faint);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.history-who {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-change {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.history-msg {
+  grid-column: 2 / -1;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.history-item[open] .history-msg {
+  color: var(--text);
+}
+
+.history-note {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.history-diff {
+  margin: 2px 0 10px;
+}
+
+.history-meta {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.history-meta code {
+  user-select: all;
+}
+
+.diff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+}
+
+.history-hide,
+.diff-more {
+  margin: 4px 0 0;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.diff {
+  margin: 0;
+  padding: 6px 0;
+  overflow-x: auto;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* Notes are prose: wrap long lines rather than scroll sideways. */
+.diff > span {
+  display: block;
+  min-height: 1.45em;
+  padding: 0 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* An unchanged paragraph shows its first two lines; the change is the point. */
+.diff:not(.diff-full) > .diff-ctx {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.diff-ctx {
+  color: var(--muted);
+}
+
+.diff-add {
+  color: #1a7f37;
+  background: rgba(46, 160, 67, 0.1);
+}
+
+.diff-del {
+  color: var(--danger);
+  background: rgba(248, 81, 73, 0.08);
+}
+
+/* The words that changed within a line. */
+/* Plain text color on a stronger fill, for contrast in both themes. */
+.diff ins,
+.diff del {
+  border-radius: 2px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.diff ins {
+  background: rgba(46, 160, 67, 0.32);
+}
+
+.diff del {
+  background: rgba(248, 81, 73, 0.3);
+}
+
+.diff-hunk {
+  margin-top: 4px;
+  color: var(--faint);
+  font-family: var(--font);
+  font-size: 11px;
+}
+
+.diff-hunk:first-child {
+  margin-top: 0;
+}
+
+.diff-meta {
+  color: var(--faint);
+}
+
+@media (prefers-color-scheme: dark) {
+  .diff-add {
+    color: #56d364;
+  }
+}
+
+/* Vault health: the doctor's findings, one group per rule. */
+
+.health-summary {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.health-rule summary,
+.health-suggestions > summary {
+  padding: 5px 0;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.health-rule summary .where,
+.health-suggestions > summary .where {
+  margin-left: 6px;
+}
+
+.health-rule-name {
+  font-weight: 600;
+}
+
+.health-rule.sev-error .health-rule-name {
+  color: var(--danger);
+}
+
+.health-rule.sev-warning .health-rule-name {
+  color: var(--c2);
+}
+
+.health-rule ul {
+  margin: 2px 0 8px 16px;
+}
+
+.health-suggestions {
+  margin-top: 6px;
+}
+
+.health-suggestions > .health-rule {
+  margin-left: 16px;
+}
+
+.health-message {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.health-message + .health-message {
+  margin-top: 3px;
+}
+
+.health-message a {
+  font-size: inherit;
+}
+
+@media (max-width: 820px) {
+  .health-rule summary,
+  .health-suggestions > summary,
+  .history-row {
+    min-height: 40px;
+    padding: 10px 0;
+  }
+
+  .history-hide,
+  .diff-more {
+    padding: 10px 0;
+  }
+}

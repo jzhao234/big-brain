@@ -106,11 +106,13 @@ describe("review findings", () => {
     git(...id, "commit", "-qam", "scrub");
     fs.mkdirSync(path.join(dir, "life"), { recursive: true });
     git("mv", "work/clients/Deal.md", "life/Deal.md");
-    git(...id, "commit", "-qm", "move to life");
+    git(...id, "commit", "-qm", "move work/clients/Deal.md to life");
     const vault = Vault.open(dir, { scope: "personal" });
     const versions = noteHistory(vault, "Deal").versions;
+    // Its message names the file outside the scope: a scope sees only
+    // big-brain's own messages about the note.
     expect(versions.map((v) => [v.message, v.change, v.previousPath])).toEqual([
-      ["move to life", "A", undefined],
+      ["(message hidden from this connection)", "A", undefined],
     ]);
     expect(JSON.stringify(versions)).not.toContain("work/");
     expect(noteDiff(vault, "Deal").diff).not.toContain("Confidential");

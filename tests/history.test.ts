@@ -578,3 +578,74 @@ describe("agent names", () => {
     expect(agentFromUserAgent(undefined)).toBeUndefined();
   });
 });
+
+describe("history in a scoped vault, and read-only git", () => {
+  const id = ["-c", "user.name=T", "-c", "user.email=t@x"];
+  const commitAll = (message: string) => {
+    git(["add", "-A"], dir);
+    git([...id, "commit", "-q", "-m", message], dir);
+  };
+
+  it("shows a scope only big-brain's own messages about the note", () => {
+    const vault = makeVault();
+    vault.createNote({ title: "Release", folder: "notes", body: "one" });
+    vault.appendToNote("notes/Release.md", "two");
+    // A copy changes only the note, yet its message names a private file.
+    fs.mkdirSync(path.join(dir, "private"));
+    fs.writeFileSync(path.join(dir, "private/Acquisition.md"), "# Acquisition\n\nthree\n");
+    commitAll("add acquisition");
+    fs.copyFileSync(path.join(dir, "private/Acquisition.md"), path.join(dir, "notes/Release.md"));
+    git(["add", "notes/Release.md"], dir);
+    git([...id, "commit", "-q", "-m", "copy private/Acquisition.md to notes/Release.md"], dir);
+    // A message made to look like big-brain's, about another note.
+    fs.appendFileSync(path.join(dir, "notes/Release.md"), "four\n");
+    git(["add", "notes/Release.md"], dir);
+    git([...id, "commit", "-q", "-m", "big-brain: edit private/Acquisition.md"], dir);
+    const scoped = new Vault(dir, { include: ["notes"], scope: "public" });
+    const messages = noteHistory(scoped, "notes/Release.md").versions.map((v) => v.message);
+    expect(messages).toEqual([
+      "(message hidden from this connection)",
+      "(message hidden from this connection)",
+      "big-brain: append notes/Release.md",
+      "big-brain: create notes/Release.md",
+    ]);
+    const copy = git(["rev-parse", "HEAD~1"], dir).trim();
+    expect(JSON.stringify(noteDiff(scoped, "notes/Release.md", { commit: copy }))).not.toMatch(
+      /private/,
+    );
+    // The whole vault sees every message.
+    expect(noteHistory(new Vault(dir), "notes/Release.md").versions[1]!.message).toMatch(
+      /Acquisition/,
+    );
+  });
+
+  it("hides the message of a move in from outside the scope", () => {
+    makeVault();
+    fs.mkdirSync(path.join(dir, "private"));
+    fs.writeFileSync(path.join(dir, "private/Acquisition target.md"), "# Plan\n\nbody\n");
+    commitAll("add plan");
+    fs.mkdirSync(path.join(dir, "notes"));
+    git(["mv", "private/Acquisition target.md", "notes/Plan.md"], dir);
+    commitAll("rename Acquisition target to Plan");
+    const scoped = new Vault(dir, { include: ["notes"] });
+    const [moved] = noteHistory(scoped, "notes/Plan.md").versions;
+    expect(moved!.change).toBe("A");
+    expect(moved!.previousPath).toBeUndefined();
+    expect(moved!.message).toMatch(/^\(message hidden/);
+  });
+
+  it("looks at history without rewriting git's index", () => {
+    const vault = makeVault();
+    vault.createNote({ title: "Plan", folder: "notes", body: "one" });
+    const index = path.join(repo, ".git", "index");
+    // A new timestamp on a committed, unchanged file: git status would
+    // refresh the index and write it back.
+    const later = new Date(Date.now() + 60_000);
+    fs.utimesSync(path.join(dir, "notes/Plan.md"), later, later);
+    const before = fs.readFileSync(index);
+    const beforeStat = fs.statSync(index);
+    expect(noteHistory(vault, "notes/Plan.md").uncommitted).toBe(false);
+    expect(fs.readFileSync(index).equals(before)).toBe(true);
+    expect(fs.statSync(index).mtimeMs).toBe(beforeStat.mtimeMs);
+  });
+});

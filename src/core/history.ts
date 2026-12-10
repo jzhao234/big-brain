@@ -53,8 +53,10 @@ function requireGit(vault: Vault): void {
   }
 }
 
-function found(vault: Vault, ref: string): Note {
+/** The note a reference names, or the note itself when the caller already has it. */
+function found(vault: Vault, ref: string | Note): Note {
   vault.refresh();
+  if (typeof ref !== "string") return ref;
   const note = vault.get(ref);
   if (!note) throw new Error(`Note not found: ${ref}`);
   return note;
@@ -138,7 +140,30 @@ function versions(vault: Vault, note: Note, limit: number): Located[] {
       ...(change === "R" ? { previousPath: inVault(first), previousRepoPath: first } : {}),
     });
   }
+  hideForeignMessages(vault, result);
   return result;
+}
+
+const HIDDEN_MESSAGE = "(message hidden from this connection)";
+
+/** big-brain's own commit messages: "big-brain: <operation> <path>". */
+const OWN_MESSAGE =
+  /^big-brain: (?:append|edit|rewrite|update frontmatter|complete task in|update task in|create|archive) (.+)$/;
+const OWN_REVERT = /^big-brain: revert (.+) to [0-9a-f]{7}$/;
+
+/**
+ * In a scoped vault, a commit message is free text that can name anything
+ * outside the scope ("copy private/Deal.md to notes/Plan.md"), whatever
+ * files the commit changed. Only big-brain's own messages about this note
+ * itself are shown; every other message is hidden.
+ */
+function hideForeignMessages(vault: Vault, list: Located[]): void {
+  if (vault.include === undefined) return;
+  for (const v of list) {
+    const named = (OWN_MESSAGE.exec(v.message) ?? OWN_REVERT.exec(v.message))?.[1];
+    const ownPaths = [v.path, v.previousPath].filter((p): p is string => p !== undefined);
+    if (named === undefined || !ownPaths.includes(named)) v.message = HIDDEN_MESSAGE;
+  }
 }
 
 function publicVersion(v: Located): NoteVersion {
@@ -154,7 +179,11 @@ export interface NoteHistory {
 }
 
 /** A note's commits, newest first. */
-export function noteHistory(vault: Vault, ref: string, limit = DEFAULT_HISTORY): NoteHistory {
+export function noteHistory(
+  vault: Vault,
+  ref: string | Note,
+  limit = DEFAULT_HISTORY,
+): NoteHistory {
   const note = found(vault, ref);
   const list = versions(vault, note, Math.min(Math.max(1, Math.floor(limit)), MAX_HISTORY));
   return {
@@ -228,7 +257,7 @@ export interface NoteDiff {
  */
 export function noteDiff(
   vault: Vault,
-  ref: string,
+  ref: string | Note,
   opts: { commit?: string; since?: string } = {},
 ): NoteDiff {
   if (opts.commit !== undefined && opts.since !== undefined) {
