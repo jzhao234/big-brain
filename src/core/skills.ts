@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isByproduct } from "./skill-marker.js";
 
 /**
  * Locate the packaged skills for one agent (big-brain/skills/<agent>). Each
@@ -54,13 +55,17 @@ export function installSkills(
   const skipped: string[] = [];
 
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory() || isByproduct(entry.name)) continue;
     const destSkill = path.join(targetDir, entry.name);
     if (fs.existsSync(destSkill) && !opts.force) {
       skipped.push(entry.name);
       continue;
     }
-    fs.cpSync(path.join(src, entry.name), destSkill, { recursive: true, force: true });
+    fs.cpSync(path.join(src, entry.name), destSkill, {
+      recursive: true,
+      force: true,
+      filter: (from) => !isByproduct(path.basename(from)),
+    });
     installed.push(entry.name);
   }
   return { targetDir, installed: installed.sort(), skipped: skipped.sort() };

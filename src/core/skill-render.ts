@@ -15,6 +15,7 @@ import {
   generatedUnedited,
   hashFiles,
   hashTree,
+  isByproduct,
   markerLine,
   readMarker,
   readTree,
@@ -538,7 +539,7 @@ export function planRender(
     for (const entry of fs
       .readdirSync(sourceRoot, { withFileTypes: true })
       .sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.name.startsWith(".")) continue;
+      if (entry.name.startsWith(".") || isByproduct(entry.name)) continue;
       const dir = path.join(sourceRoot, entry.name);
       if (entry.isSymbolicLink()) throw new Error(`${entry.name}: sources cannot be symlinks`);
       if (!entry.isDirectory()) continue;
@@ -568,7 +569,8 @@ export function planRender(
       .readdirSync(skillsRoot, { withFileTypes: true })
       .sort((a, b) => a.name.localeCompare(b.name))) {
       const rel = `${agent.name}/skills/${entry.name}`;
-      if (entry.name.startsWith(".") || !entry.isDirectory() || planned.has(rel)) continue;
+      if (entry.name.startsWith(".") || isByproduct(entry.name)) continue;
+      if (!entry.isDirectory() || planned.has(rel)) continue;
       const dir = path.join(skillsRoot, entry.name);
       if (!readMarker(dir)) continue; // a hand-written skill: not render's
       // One read gives both the state and the hash apply rechecks, so an

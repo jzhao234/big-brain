@@ -3,7 +3,16 @@ import os from "node:os";
 import path from "node:path";
 import yaml from "js-yaml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AGENTS, agentPaths, getAgent, installAgent, saveToProfile } from "../src/core/agents.js";
+import {
+  AGENTS,
+  agentPaths,
+  collectEntries,
+  entryState,
+  getAgent,
+  installAgent,
+  saveToProfile,
+  treeHash,
+} from "../src/core/agents.js";
 import { parseFrontmatter } from "../src/core/frontmatter.js";
 import { generatedUnedited, readMarker, readTree } from "../src/core/skill-marker.js";
 import {
@@ -591,5 +600,110 @@ describe("agents save", () => {
     expect(() => saveToProfile(p, vaultDir, ["skills/test"], [], { force: true })).toThrow(
       /renders this skill from agents\/skills\/test/,
     );
+  });
+});
+
+describe("byproducts: Python's __pycache__ and Finder's .DS_Store", () => {
+  const LOCK_SKILL = "---\nname: lock\ndescription: Hold a lock.\n---\n\n# lock\n";
+  const pyc = (dir: string) => path.join(dir, "scripts", "__pycache__", "lock.cpython-312.pyc");
+
+  it("leaves them out of every rendered copy", () => {
+    const dir = source("lock", LOCK_SKILL, { "scripts/lock.py": "print('hi')\n" });
+    write(pyc(dir), "bytecode");
+    write(path.join(dir, ".DS_Store"), "finder");
+    render();
+    for (const agent of ["claude", "codex", "agy"]) {
+      expect(fs.existsSync(out(agent, "lock", "scripts/lock.py"))).toBe(true);
+      expect(fs.existsSync(out(agent, "lock", "scripts/__pycache__"))).toBe(false);
+      expect(fs.existsSync(out(agent, "lock", ".DS_Store"))).toBe(false);
+    }
+  });
+
+  it("keeps copies current when a script's bytecode appears in the source or a copy", () => {
+    const dir = source("lock", LOCK_SKILL, { "scripts/lock.py": "print('hi')\n" });
+    render();
+    // The vault's tests import the source's script; an agent runs its copy through the link.
+    write(pyc(dir), "bytecode");
+    write(pyc(path.dirname(out("claude", "lock"))), "bytecode");
+    expect(planRender(vaultDir, "agents").items.map((i) => [i.agent, i.state])).toEqual([
+      ["claude", "current"],
+      ["codex", "current"],
+      ["agy", "current"],
+    ]);
+  });
+
+  it("are not linked as agent files", () => {
+    const p = agentPaths(vaultDir, "agents", getAgent("claude"), sys());
+    write(path.join(p.profile, "files", "bin", "tool.py"), "print('hi')\n");
+    write(path.join(p.profile, "files", "bin", "__pycache__", "tool.cpython-312.pyc"), "bytecode");
+    const files = collectEntries(p).filter((e) => e.kind === "file");
+    expect(files.map((e) => e.rel)).toEqual(["bin/tool.py"]);
+  });
+
+  it("stay behind when a skill folder is saved into the vault", () => {
+    const p = agentPaths(vaultDir, "agents", getAgent("claude"), sys());
+    const home = path.join(p.home, "skills", "lock");
+    write(path.join(home, "SKILL.md"), LOCK_SKILL);
+    write(path.join(home, "scripts", "lock.py"), "print('hi')\n");
+    write(pyc(home), "bytecode");
+    write(path.join(home, ".DS_Store"), "finder");
+    saveToProfile(p, vaultDir, ["skills/lock"], [], { force: true });
+    const saved = path.join(p.profile, "skills", "lock");
+    expect(fs.existsSync(path.join(saved, "scripts", "lock.py"))).toBe(true);
+    expect(fs.existsSync(path.join(saved, "scripts", "__pycache__"))).toBe(false);
+    expect(fs.existsSync(path.join(saved, ".DS_Store"))).toBe(false);
+  });
+
+  it("don't change the hash that recognizes a bundled skill big-brain copied", () => {
+    const dir = path.join(root, "copy");
+    write(path.join(dir, "SKILL.md"), LOCK_SKILL);
+    write(path.join(dir, "scripts", "lock.py"), "print('hi')\n");
+    const before = treeHash(dir);
+    write(pyc(dir), "bytecode");
+    write(path.join(dir, ".DS_Store"), "finder");
+    expect(treeHash(dir)).toBe(before);
+  });
+
+  it("leave an installed bundled skill in place rather than replacing it", () => {
+    const p = agentPaths(vaultDir, "agents", getAgent("claude"), sys());
+    installAgent(p, {});
+    const brain = collectEntries(p).find((e) => e.rel === "skills/brain");
+    expect(brain?.kind).toBe("bundled-skill");
+    write(path.join(p.home, "skills", "brain", "__pycache__", "x.cpython-312.pyc"), "bytecode");
+    write(path.join(p.home, "skills", "brain", ".DS_Store"), "finder");
+    expect(entryState(p, brain as NonNullable<typeof brain>)).toBe("copied");
+  });
+
+  it("still can't hide a symlink out of the vault", () => {
+    const dir = source("lock", LOCK_SKILL, { "scripts/lock.py": "print('hi')\n" });
+    fs.mkdirSync(path.join(dir, "scripts", "__pycache__"), { recursive: true });
+    fs.symlinkSync(root, path.join(dir, "scripts", "__pycache__", "escape"));
+    expect(() => readTree(dir)).toThrow(/is a symlink/);
+    const p = agentPaths(vaultDir, "agents", getAgent("claude"), sys());
+    const copy = path.join(p.profile, "skills", "tool");
+    write(path.join(copy, "SKILL.md"), LOCK_SKILL);
+    fs.mkdirSync(path.join(copy, "__pycache__"));
+    fs.symlinkSync(root, path.join(copy, "__pycache__", "escape"));
+    expect(() => collectEntries(p)).toThrow(/Symlinks are not allowed in an agent profile/);
+  });
+
+  it("at the top of a skills folder are not skills", () => {
+    source("lock", LOCK_SKILL);
+    write(path.join(vaultDir, "agents", "skills", "__pycache__", "helper.cpython-312.pyc"), "x");
+    write(path.join(vaultDir, "agents", "claude", "skills", "__pycache__", "helper.pyc"), "x");
+    expect(() => render()).not.toThrow();
+    const p = agentPaths(vaultDir, "agents", getAgent("claude"), sys());
+    expect(collectEntries(p).some((e) => e.rel.includes("__pycache__"))).toBe(false);
+  });
+
+  it("can't be saved by naming them", () => {
+    const p = agentPaths(vaultDir, "agents", getAgent("claude"), sys());
+    write(path.join(p.home, ".DS_Store"), "finder");
+    write(path.join(p.home, "bin", "__pycache__", "tool.cpython-312.pyc"), "bytecode");
+    for (const rel of [".DS_Store", "bin/__pycache__/tool.cpython-312.pyc"]) {
+      expect(() => saveToProfile(p, vaultDir, [rel], [], { force: true })).toThrow(
+        /made by a tool/,
+      );
+    }
   });
 });

@@ -7,12 +7,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AGENTS } from "../dist/core/agents.js";
+import { isByproduct } from "../dist/core/skill-marker.js";
 import { loadSkillSource, renderSkill } from "../dist/core/skill-render.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "skills");
 const sources = path.join(root, "source");
 const copies = [];
 for (const name of fs.readdirSync(sources).sort()) {
+  if (name.startsWith(".") || isByproduct(name)) continue;
   const source = loadSkillSource(path.join(sources, name), AGENTS);
   for (const agent of source.agents) {
     copies.push({ out: path.join(root, agent.name, name), files: renderSkill(source, agent) });
