@@ -2,6 +2,13 @@
 
 All notable changes to big-brain. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) (below 1.0, a minor version may change behavior).
 
+## 0.6.1 (2026-12-15)
+
+### Fixed
+
+- Python's `__pycache__` folders and Finder's `.DS_Store` files are never part of a skill or an agent profile. Before, once a skill's script had been imported (by the vault's tests, or by an agent running it through its link to the vault), `agents render` copied the bytecode into every agent's copy, `agents render --check` reported those copies behind their source (or edited by hand, when the bytecode was in a copy), `agents install` linked `files/` bytecode into the agent's home, `agents save` copied it into the vault, and a `__pycache__` directly in a skills folder stopped render and install as a skill with no SKILL.md. Now they are skipped everywhere, an installed bundled skill that only gained them stays in place, `agents save` refuses one named outright, and a symlink inside one is still refused.
+- One upgrade note: a copy that 0.6.0 or earlier rendered from a source that held `__pycache__` shows once as edited by hand; `agents render --replace` renders it again, backing up the old copy first.
+
 ## 0.6.0 (2026-12-15)
 
 The first release since 0.4.0. It includes the 0.5.0 changes below, which were prepared but never published.

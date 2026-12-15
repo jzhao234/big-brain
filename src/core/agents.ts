@@ -20,7 +20,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
-import { isGeneratedSkill } from "./skill-marker.js";
+import { isByproduct, isGeneratedSkill } from "./skill-marker.js";
 import { bundledSkillsDir } from "./skills.js";
 
 // ---------------------------------------------------------------------------
@@ -304,6 +304,10 @@ export function normalizeRel(input: string): string {
 }
 
 function checkManageable(p: AgentPaths, rel: string, what: string): void {
+  const byproduct = rel.split("/").find(isByproduct);
+  if (byproduct) {
+    throw new Error(`${what}: ${rel} is made by a tool (${byproduct}), never part of a profile`);
+  }
   if (p.agent.reserved.some((name) => sameName(name, rel))) {
     throw new Error(
       `${what}: ${rel} is ${p.agent.label}'s own settings or credentials file and is never managed as a file`,
@@ -320,18 +324,22 @@ function checkManageable(p: AgentPaths, rel: string, what: string): void {
   }
 }
 
-/** Walk a vault directory; refuses symlinks so nothing can point outside the vault. */
+/** Walk a vault directory, byproducts aside; refuses symlinks so nothing can point outside the vault. */
 function walkFiles(dir: string, base = dir): string[] {
   const out: string[] = [];
   for (const entry of fs
     .readdirSync(dir, { withFileTypes: true })
     .sort((a, b) => a.name.localeCompare(b.name))) {
     const abs = path.join(dir, entry.name);
-    if (entry.name === ".DS_Store") continue;
     if (entry.isSymbolicLink()) {
       throw new Error(
         `Symlinks are not allowed in an agent profile: ${toRel(path.relative(base, abs))}`,
       );
+    }
+    if (isByproduct(entry.name)) {
+      // Never an entry, but install links whole skill folders, so its symlinks are refused too.
+      if (entry.isDirectory()) walkFiles(abs, base);
+      continue;
     }
     if (entry.isDirectory()) out.push(...walkFiles(abs, base));
     else if (entry.isFile()) out.push(abs);
@@ -362,8 +370,8 @@ export function collectEntries(p: AgentPaths): Entry[] {
     for (const entry of fs
       .readdirSync(skillsRoot, { withFileTypes: true })
       .sort((a, b) => a.name.localeCompare(b.name))) {
-      // Hidden folders are not skills (agents render stages copies in them).
-      if (entry.name.startsWith(".")) continue;
+      // Hidden folders are not skills (agents render stages copies in them), nor byproducts.
+      if (entry.name.startsWith(".") || isByproduct(entry.name)) continue;
       const abs = path.join(skillsRoot, entry.name);
       if (entry.isSymbolicLink()) {
         throw new Error(`Symlinks are not allowed in an agent profile: skills/${entry.name}`);
@@ -396,7 +404,8 @@ export function collectEntries(p: AgentPaths): Entry[] {
   const bundled = bundledSkillsDir(p.agent.name);
   if (bundled) {
     for (const entry of fs.readdirSync(bundled, { withFileTypes: true })) {
-      if (!entry.isDirectory() || vaultSkills.has(entry.name)) continue; // the vault wins
+      if (!entry.isDirectory() || isByproduct(entry.name)) continue;
+      if (vaultSkills.has(entry.name)) continue; // the vault wins
       entries.push({
         rel: `${p.agent.skillsDir}/${entry.name}`,
         src: path.join(bundled, entry.name),
@@ -433,8 +442,13 @@ function sameTree(a: string, b: string): boolean {
   const sb = fs.statSync(b);
   if (sa.isDirectory() !== sb.isDirectory()) return false;
   if (!sa.isDirectory()) return fs.readFileSync(a).equals(fs.readFileSync(b));
-  const la = fs.readdirSync(a).sort();
-  const lb = fs.readdirSync(b).sort();
+  const list = (dir: string) =>
+    fs
+      .readdirSync(dir)
+      .filter((n) => !isByproduct(n))
+      .sort();
+  const la = list(a);
+  const lb = list(b);
   if (la.join("\0") !== lb.join("\0")) return false;
   return la.every((n) => sameTree(path.join(a, n), path.join(b, n)));
 }
@@ -492,7 +506,7 @@ export function parentProblem(home: string, rel: string): string | null {
   return null;
 }
 
-/** Content hash of a folder (relative paths and file bytes), to recognize a copy big-brain made. */
+/** Content hash of a folder (relative paths and file bytes, byproducts aside), to recognize a copy big-brain made. */
 export function treeHash(dir: string): string {
   const hash = crypto.createHash("sha256");
   const visit = (abs: string, rel: string): void => {
@@ -500,6 +514,7 @@ export function treeHash(dir: string): string {
     if (st.isDirectory()) {
       hash.update(`d\0${rel}\0`);
       for (const name of fs.readdirSync(abs).sort()) {
+        if (isByproduct(name)) continue;
         visit(path.join(abs, name), rel ? `${rel}/${name}` : name);
       }
     } else if (st.isSymbolicLink()) {
@@ -1419,7 +1434,10 @@ export function installAgent(p: AgentPaths, opts: InstallOptions = {}): InstallR
           staging = fs.mkdtempSync(path.join(p.home, ".big-brain-staging-"));
         }
         const staged = path.join(staging, path.basename(dst));
-        fs.cpSync(lp.entry.src, staged, { recursive: true });
+        fs.cpSync(lp.entry.src, staged, {
+          recursive: true,
+          filter: (src) => !isByproduct(path.basename(src)),
+        });
         fs.renameSync(staged, dst);
         undo.push(() => fs.rmSync(dst, { recursive: true, force: true }));
       } else {
@@ -1576,7 +1594,9 @@ function checkTree(p: AgentPaths, abs: string, rel: string): void {
     throw new Error(`${rel} is a symlink; save the file it points to instead`);
   checkManageable(p, rel, "save");
   if (st.isDirectory()) {
-    for (const name of fs.readdirSync(abs)) checkTree(p, path.join(abs, name), `${rel}/${name}`);
+    for (const name of fs.readdirSync(abs)) {
+      if (!isByproduct(name)) checkTree(p, path.join(abs, name), `${rel}/${name}`);
+    }
   }
 }
 
@@ -1742,7 +1762,11 @@ export function saveToProfile(
         scratch = fs.mkdtempSync(path.join(p.profile, ".big-brain-tmp-"));
       }
       const staged = path.join(scratch, `new-${n}`);
-      fs.cpSync(job.abs, staged, { recursive: true, preserveTimestamps: true });
+      fs.cpSync(job.abs, staged, {
+        recursive: true,
+        preserveTimestamps: true,
+        filter: (src) => !isByproduct(path.basename(src)), // byproducts stay behind
+      });
       if (fs.existsSync(job.target)) {
         const aside = path.join(scratch as string, `old-${n}`);
         fs.renameSync(job.target, aside);
