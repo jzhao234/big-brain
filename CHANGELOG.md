@@ -27,6 +27,8 @@ All notable changes to big-brain. The format follows [Keep a Changelog](https://
 
 ### Fixed
 
+- `big-brain agents install` no longer damages an agent's settings when the vault turns an object into a single value (`statusLine: {...}` to `statusLine: null`, or a Codex `[tui]` table to `tui = false`): before, it removed the object's keys but kept the object, leaving `{}` behind and dropping keys even from an object edited here, and `--replace` failed on Codex's TOML. Now the whole object is a conflict, nothing inside it changes, and `--replace` replaces it, its TOML sections included.
+- `big-brain agents save` and `install` compare names without regard to case: `.ENV`, `prod.ENV`, `cache.DB` or `HISTORY` inside a skill are refused like their lowercase forms, and `.Credentials.json`, `Settings.json`, `Auth.json`, `Sessions/` or a `claude.md` beside `CLAUDE.md` can't slip past the checks (on macOS and Windows they are the same files as the lowercase ones).
 - A scoped connection sees only big-brain's own commit messages about a note. Any other message is free text that could name notes outside its folders ("copy private/Deal.md to notes/Release.md"), so `note_history`, `diff_note` and the web UI show it as hidden.
 - `vault_health` no longer holds up the MCP server: dating each note's lines with `git blame` (for the stale-summary check) now runs without blocking, so other requests are answered meanwhile.
 - Reading a note's history or the vault's health no longer rewrites git's index: the status checks behind them run with `--no-optional-locks`.
