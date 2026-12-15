@@ -2,7 +2,9 @@
 
 All notable changes to big-brain. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) (below 1.0, a minor version may change behavior).
 
-## Unreleased
+## 0.6.0 (2026-12-15)
+
+The first release since 0.4.0. It includes the 0.5.0 changes below, which were prepared but never published.
 
 ### Added
 
@@ -18,7 +20,7 @@ All notable changes to big-brain. The format follows [Keep a Changelog](https://
 - `mcp-http` limits each client to 600 requests a minute on `/mcp`, and as much again on the web UI, answering 429 past that. The limit runs before the token or Access check, so credentials can't be guessed without end. Behind Cloudflare Access, where every request arrives from the tunnel's local address, a client is the address Cloudflare reports in `Cf-Connecting-IP`; otherwise it is the connection's address, since a client could forge the header.
 - `big-brain agents install` sets up git hooks for every repository on the machine from `agents/git-hooks/` in the vault: it links each hook into the folder the global `core.hooksPath` names (`~/.config/git/hooks` when unset, and then sets it), with the same plan-first, backup and rollback rules as agent profiles. `agents status` reports them. Use it for a hook every commit should pass, such as a secret scan, whether you or an agent commits.
 - The MCP server sends instructions when a client connects, telling the assistant to read the vault before answering about your work and to save as it goes without being asked: a dated Log line for decisions and progress (`daily_log` when no note owns it), `capture` for things with no home yet, `add_task` for action items, a linked note for durable facts, and the vault's own `AGENTS.md` or `CLAUDE.md` over these defaults. Before, an assistant with no custom instructions (a browser chat, for example) only wrote when you asked, because tool descriptions say what a tool does, not when to use it.
-- Every MCP tool declares tool hints (MCP annotations): the 10 tools that only read (`brain_overview`, `search_notes`, `read_note`, `list_notes`, `list_projects`, `list_tasks`, `list_tags`, `note_links`, `related_notes`, `vault_health`) are marked read-only, writes say whether they only add (a new note, task or line) or can change what is there (`create_note` among them, since `overwrite` replaces a note), and no tool reaches outside the vault. Clients use the hints to decide what needs your confirmation: ChatGPT treats any tool without them as a write, so before this it asked before every search.
+- Every MCP tool declares tool hints (MCP annotations): the 12 tools that only read (`brain_overview`, `search_notes`, `read_note`, `list_notes`, `list_projects`, `list_tasks`, `list_tags`, `note_links`, `related_notes`, `note_history`, `diff_note`, `vault_health`) are marked read-only, writes say whether they only add (a new note, task or line) or can change what is there (`create_note` among them, since `overwrite` replaces a note), and no tool reaches outside the vault. Clients use the hints to decide what needs your confirmation: ChatGPT treats any tool without them as a write, so before this it asked before every search.
 - `big-brain mcp-http --auth cloudflare-access` runs the remote MCP server behind Cloudflare Access, so ChatGPT's custom MCP servers and other connectors that sign in with OAuth can reach your vault. Access signs you in (and runs the OAuth flow with its Managed OAuth), then forwards each request with a signed JWT; Big Brain checks its signature against your team's published keys, its issuer, its expiry, and the application's AUD tag (`--access-team-domain`, `--access-aud`), and refuses anything else with 401, so a request that bypasses Access gets nothing. The static token stays the default. Setup steps are in [docs/mcp-setup.md](docs/mcp-setup.md#behind-cloudflare-access-chatgpt).
 
 ### Changed
@@ -45,7 +47,9 @@ All notable changes to big-brain. The format follows [Keep a Changelog](https://
 - `big-brain init --vault <dir>` scaffolds into that folder instead of the current one.
 - `big-brain mcp-http`: `/health` answers local probes when `--allowed-hosts` names only the public hostname; allowed hosts match in any case, with a port, or as a bare IPv6 address, and an empty list means none was given; a token containing whitespace is refused at startup (it could never be sent in a bearer header); and every request-body error (an unsupported charset, a corrupt gzip stream) answers as JSON-RPC instead of an HTML error page.
 
-## 0.5.0 (2026-11-23)
+## 0.5.0 (never published)
+
+Prepared on 2026-11-23 but never published to npm; these changes first ship in 0.6.0.
 
 ### Added
 
