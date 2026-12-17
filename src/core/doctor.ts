@@ -305,26 +305,59 @@ function headingFindings(note: Note): DoctorFinding[] {
   return repeatedHeadings(note).map((repeat) => headingFinding(note, repeat));
 }
 
-/** Headings repeated among their siblings, with how many times and their parent heading's text. */
-function repeatedHeadings(note: Note): Array<{ text: string; count: number; parent: string }> {
-  const counts = new Map<string, { text: string; count: number; parent: string }>();
+interface HeadingRepeat {
+  text: string;
+  count: number;
+  /** The texts of the headings above it, outermost first. */
+  path: string;
+}
+
+/** Headings repeated among their siblings, with how many times and where. */
+function repeatedHeadings(note: Note): HeadingRepeat[] {
+  const counts = new Map<string, HeadingRepeat>();
   // Parents are identified by line, not text: two "## Log" sections are
   // different parents even though they share a name.
   const parents: Array<{ depth: number; line: number; text: string }> = [];
   for (const h of note.headings) {
     while (parents.length > 0 && parents[parents.length - 1]!.depth >= h.depth) parents.pop();
-    const parent = parents[parents.length - 1];
-    const key = `${parent?.line ?? -1}\0${nameKey(h.text)}`;
-    const entry = counts.get(key) ?? {
-      text: h.text,
-      count: 0,
-      parent: nameKey(parent?.text ?? ""),
-    };
+    const key = `${parents[parents.length - 1]?.line ?? -1}\0${nameKey(h.text)}`;
+    const path = parents.map((p) => nameKey(p.text)).join("\0");
+    const entry = counts.get(key) ?? { text: h.text, count: 0, path };
     entry.count++;
     counts.set(key, entry);
     parents.push({ depth: h.depth, line: h.line, text: h.text });
   }
   return [...counts.values()].filter((c) => c.count > 1);
+}
+
+/**
+ * Repeated headings a write made worse. Sections have no identity that
+ * survives an edit (lines shift; parents can share a name or be renamed), so
+ * this counts, for each heading text, the extra copies across the whole note
+ * (a heading appearing 3 times among siblings is 2 extra), and reports a text
+ * whose count of extras grew. Of its repeats, those not found unchanged in the
+ * earlier version are listed, or all of them if every one moved.
+ */
+function worseHeadings(before: Note | undefined, after: Note): HeadingRepeat[] {
+  const extras = (repeats: HeadingRepeat[]) => {
+    const byText = new Map<string, number>();
+    for (const r of repeats) {
+      byText.set(nameKey(r.text), (byText.get(nameKey(r.text)) ?? 0) + r.count - 1);
+    }
+    return byText;
+  };
+  const was = before && !before.archived ? repeatedHeadings(before) : [];
+  const now = after.archived ? [] : repeatedHeadings(after);
+  const wasExtras = extras(was);
+  const unchanged = new Set(was.map((r) => `${r.path}\0${nameKey(r.text)}\0${r.count}`));
+  const worse: HeadingRepeat[] = [];
+  for (const [text, count] of extras(now)) {
+    if (count <= (wasExtras.get(text) ?? 0)) continue;
+    const repeats = now.filter((r) => nameKey(r.text) === text);
+    const changed = repeats.filter((r) => !unchanged.has(`${r.path}\0${text}\0${r.count}`));
+    worse.push(...(changed.length > 0 ? changed : repeats));
+  }
+  return worse;
 }
 
 function headingFinding(note: Note, repeat: { text: string; count: number }): DoctorFinding {
@@ -432,22 +465,11 @@ export function writeWarnings(writes: NoteWrite[]): DoctorFinding[] {
   const reported = new Set<string>();
   for (const { vault, before, after } of byPath.values()) {
     const had = new Set((before ? noteFindings(vault, before) : []).map(key));
-    // A repeated heading is new only if it's repeated more often than before
-    // under a parent of the same name: compared by text, not line, since a
-    // write that adds lines shifts every heading, and one that removes a
-    // repeat isn't making things worse.
-    const where = (r: { text: string; parent: string }) => `${r.parent}\0${nameKey(r.text)}`;
-    const headingCounts = new Map<string, number>();
-    for (const r of before ? repeatedHeadings(before) : []) {
-      headingCounts.set(where(r), Math.max(headingCounts.get(where(r)) ?? 0, r.count));
-    }
     const found = [
       ...noteFindings(vault, after).filter(
         (f) => f.rule !== "duplicate-heading" && !had.has(key(f)),
       ),
-      ...(after.archived ? [] : repeatedHeadings(after))
-        .filter((r) => r.count > (headingCounts.get(where(r)) ?? 1))
-        .map((r) => headingFinding(after, r)),
+      ...worseHeadings(before, after).map((r) => headingFinding(after, r)),
       ...(before ? linksLeftBroken(vault, before, after) : []),
     ];
     for (const f of found) {

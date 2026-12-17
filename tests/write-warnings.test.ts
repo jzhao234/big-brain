@@ -305,6 +305,24 @@ describe("write warning edge cases", () => {
     expect(blocks[1]).toContain('Heading "Log" appears 2 times');
   });
 
+  it("tells repeats under same-named parents apart, and ignores a renamed parent", async () => {
+    write(
+      "notes/A.md",
+      "# Old\n\n## Day 1\n\n### Work\n\n#### Log\n\n#### Log\n\n#### Log\n\n## Day 2\n\n### Work\n\n#### Log\n",
+    );
+    const client = await connect();
+    const renamed = await call(client, "edit_note", {
+      ref: "A",
+      old_text: "# Old",
+      new_text: "# New",
+    });
+    expect(renamed.blocks).toHaveLength(1);
+    const more = await call(client, "append_note", { ref: "A", text: "#### Log\n\n- more" });
+    expect(more.blocks).toHaveLength(2);
+    expect(more.blocks[1]).toContain('Heading "Log" appears 2 times');
+    expect(more.blocks[1]).not.toContain("appears 3 times");
+  });
+
   it("flags a link a removed alias leaves tied between two filenames", async () => {
     write("notes/A.md", "---\naliases: [Target]\n---\n# A\n\nSee [[Target]].\n");
     write("a/Target.md", "---\ntitle: One\n---\n# One\n");
