@@ -6,7 +6,7 @@ All notable changes to big-brain. The format follows [Keep a Changelog](https://
 
 ### Added
 
-- Writes report what they broke. When an MCP write tool or a CLI write command leaves a problem that `big-brain doctor` flags (a wikilink that resolves to no note, an ambiguous link, a repeated sibling heading, a title or alias another note has, a repository another note already lists under `repos:`, or links in other notes left resolving to nothing by a changed title or a removed alias), the tool result gets a second text block listing them (at most ten), and the CLI prints them to stderr. Only problems the write introduced are listed: ones the note already had are left to `doctor`, and a repeated heading counts only when the write repeats it more. `big-brain import mem` reports on the notes it adds. Failed writes and read tools are unchanged.
+- Writes report what they broke. When an MCP write tool or a CLI write command leaves a problem that `big-brain doctor` flags (a wikilink that resolves to no note, an ambiguous link, a repeated sibling heading, a title or alias another note has, a repository another note already lists under `repos:`, or links left resolving to nothing, or to a tie between filenames, by a changed title or a removed alias), the tool result gets a second text block listing them (at most ten), and the CLI prints them to stderr. Only problems the write introduced are listed: ones the note already had are left to `doctor`, and a repeated heading counts only when the write adds copies that no earlier repeat of that heading accounts for, so renaming, moving or deleting sections doesn't warn. `big-brain import mem` reports on the notes it adds. Failed writes and read tools are unchanged.
 
 ### Changed
 
