@@ -2,6 +2,17 @@
 
 All notable changes to big-brain. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) (below 1.0, a minor version may change behavior).
 
+## 0.6.2 (2026-12-17)
+
+### Added
+
+- Writes report what they broke. When an MCP write tool or a CLI write command leaves a problem that `big-brain doctor` flags (a wikilink that resolves to no note, an ambiguous link, a repeated sibling heading, a title or alias another note has, a repository another note already lists under `repos:`, or links left resolving to nothing, or to a tie between filenames, by a changed title or a removed alias), the tool result gets a second text block listing them (at most ten), and the CLI prints them to stderr. Only problems the write introduced are listed: ones the note already had are left to `doctor`, and a repeated heading counts only when the write adds copies that no earlier repeat of that heading accounts for, so renaming, moving or deleting sections doesn't warn. `big-brain import mem` reports on the notes it adds. Failed writes and read tools are unchanged.
+
+### Changed
+
+- js-yaml 5, set up to read and write frontmatter as js-yaml 4 did: its numbers (`0b10`, `+0x1F`; `-.5` stays text), complex keys read as strings, an empty or comment-only block read as no keys (js-yaml 5 alone refuses it), and the quotes js-yaml 4 kept on YAML 1.1 lookalikes (`'no'`, `'12:30'`) and on strings starting with `-`, `?` or `:`. Replaying the 320 frontmatter blocks of a real vault through both gives the same values and byte-identical writes, rendered skills and web UI values. One difference remains: a `<<:` merge whose override repeats a numeric key (`{<<: *b, 1: new}`) now fails to parse, a js-yaml 5 bug; doctor reports such a note as bad frontmatter. The package ships its own types, so `@types/js-yaml` is gone.
+- The README says plainly that the vault is a local folder and that git and GitHub are optional.
+
 ## 0.6.1 (2026-12-15)
 
 ### Fixed

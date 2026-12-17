@@ -1,22 +1,174 @@
-import yaml from "js-yaml";
+import {
+  CORE_SCHEMA,
+  DEFAULT_SCALAR_STYLE_RULES,
+  defineMappingTag,
+  defineScalarTag,
+  dump,
+  floatCoreTag,
+  intCoreTag,
+  legacyMapTag,
+  loadAll,
+  mergeTag,
+  NOT_RESOLVED,
+  SCALAR_STYLE,
+  type ScalarLayout,
+} from "js-yaml";
+
+/*
+ * Integers and floats as js-yaml 4 read them, so moving to js-yaml 5 changes
+ * no note's values: a sign is allowed on 0x/0o/0b forms and 0b binary counts
+ * (YAML 1.2's core schema has neither), and a float needs a digit before its
+ * point when it has a sign (`-.5` stays text).
+ */
+const INT_V4 = /^[-+]?(?:0|0b[01]+|0x[0-9a-fA-F]+|0o[0-7]+|[0-9]+)$/;
+const FLOAT_V4 =
+  /^(?:[-+]?[0-9]+(?:\.[0-9]*)?(?:[eE][-+]?[0-9]+)?|\.[0-9]+(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$/;
+
+function parseIntV4(source: string): number {
+  const sign = source[0] === "-" ? -1 : 1;
+  const digits = /^[-+]/.test(source) ? source.slice(1) : source;
+  if (digits === "0") return 0; // js-yaml 4 read -0 as 0
+  const radix = { b: 2, x: 16, o: 8 }[digits[1] ?? ""];
+  return (
+    sign * (digits[0] === "0" && radix ? parseInt(digits.slice(2), radix) : parseInt(digits, 10))
+  );
+}
+
+const intTag = defineScalarTag("tag:yaml.org,2002:int", {
+  implicit: true,
+  implicitFirstChars: ["-", "+", ..."0123456789"],
+  resolve: (source) => {
+    if (!INT_V4.test(source)) return NOT_RESOLVED;
+    const value = parseIntV4(source);
+    return Number.isFinite(value) ? value : NOT_RESOLVED;
+  },
+  identify: intCoreTag.identify,
+  represent: intCoreTag.represent,
+});
+
+const floatTag = defineScalarTag("tag:yaml.org,2002:float", {
+  implicit: true,
+  implicitFirstChars: ["-", "+", ".", ..."0123456789"],
+  resolve: (source) => {
+    if (!FLOAT_V4.test(source)) return NOT_RESOLVED;
+    const lower = source.toLowerCase();
+    const sign = lower[0] === "-" ? -1 : 1;
+    const body = /^[-+]/.test(lower) ? lower.slice(1) : lower;
+    if (body === ".inf") return sign * Number.POSITIVE_INFINITY;
+    if (body === ".nan") return Number.NaN;
+    const value = sign * parseFloat(body);
+    return Number.isFinite(value) ? value : NOT_RESOLVED;
+  },
+  identify: floatCoreTag.identify,
+  represent: floatCoreTag.represent,
+});
 
 /**
- * YAML schema for frontmatter. js-yaml's default schema turns `2026-01-05`
- * into a Date, which then re-serializes as `2026-01-05T00:00:00.000Z` on the
- * next write and stringifies as a locale date when read. This is the default
- * schema minus timestamps (and the rarely used binary/omap/pairs/set tags), so
- * dates stay the strings the user wrote while `<<: *anchor` merges still work.
+ * A mapping key as js-yaml 4 stored it: a sequence key joined with commas in
+ * full (js-yaml 5's legacy map cuts it off after 20 items or 256 characters,
+ * and a rewrite would then save the shortened key), a mapping key as
+ * "[object Object]", anything else as its string. Null when it can't be one.
  */
-// Same definition as js-yaml's built-in merge type, which @types/js-yaml doesn't expose.
-const MERGE = new yaml.Type("tag:yaml.org,2002:merge", {
-  kind: "scalar",
-  resolve: (data: unknown) => data === "<<" || data === null,
+function v4Key(key: unknown): string | null {
+  const isObject = (v: unknown) => Object.prototype.toString.call(v) === "[object Object]";
+  if (Array.isArray(key)) {
+    if (key.some(Array.isArray)) return null;
+    return key.map((item) => (isObject(item) ? "[object Object]" : item)).join(",");
+  }
+  return isObject(key) ? "[object Object]" : String(key);
+}
+
+const mapTag = defineMappingTag("tag:yaml.org,2002:map", {
+  create: legacyMapTag.create,
+  identify: legacyMapTag.identify,
+  represent: legacyMapTag.represent,
+  keys: legacyMapTag.keys,
+  get: legacyMapTag.get,
+  addPair: (container, key, value) => {
+    const name = v4Key(key);
+    if (name === null) return "nested arrays are not supported inside keys";
+    // Defined, not assigned: assigning __proto__ would replace the prototype.
+    Object.defineProperty(container, name, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    return "";
+  },
+  has: (container, key) => {
+    const name = v4Key(key);
+    return name !== null && Object.hasOwn(container, name);
+  },
 });
-const SCHEMA = yaml.CORE_SCHEMA.extend({ implicit: [MERGE] });
+
+/**
+ * YAML schema for frontmatter: the core schema with js-yaml 4's numbers,
+ * `<<: *anchor` merges, and js-yaml 4's mappings (a complex key such as
+ * `? [a, b]` becomes the string "a,b" instead of failing the whole block).
+ * It has no timestamp type, so `2026-01-05` stays the string the user wrote;
+ * a Date would re-serialize as `2026-01-05T00:00:00.000Z` on the next write
+ * and stringify as a locale date when read.
+ */
+const SCHEMA = CORE_SCHEMA.withTags(intTag, floatTag, mergeTag, mapTag);
+
+/*
+ * Strings a YAML 1.1 reader would take as a boolean (`no`) or a base-60
+ * number (`12:30`) keep their quotes when written, as js-yaml 4 wrote them,
+ * so tools on older YAML still read them as text. So do strings starting with
+ * `-`, `?` or `:`, which js-yaml 4 always quoted: rewriting a note's
+ * frontmatter after the upgrade then changes only the keys it set.
+ */
+const YAML11_BOOLEANS = new Set(
+  ["y", "Y", "yes", "Yes", "YES", "on", "On", "ON"].concat([
+    "n",
+    "N",
+    "no",
+    "No",
+    "NO",
+    "off",
+    "Off",
+    "OFF",
+  ]),
+);
+const YAML11_BASE60 = /^[-+]?[0-9_]+(?::[0-9_]+)+(?:\.[0-9_]*)?$/;
+
+function quoteYaml11Lookalikes(layout: ScalarLayout): void {
+  if (layout.style !== SCALAR_STYLE.PLAIN || layout.node.tagged) return;
+  if (layout.node.tag !== layout.presenterOptions.schema.defaultScalarTag.tagName) return;
+  const value = layout.node.value;
+  if (!YAML11_BOOLEANS.has(value) && !YAML11_BASE60.test(value) && !/^[-?:]/.test(value)) return;
+  const single = (layout.allowedStylesMask & (1 << SCALAR_STYLE.SINGLE_QUOTED)) !== 0;
+  layout.style = single ? SCALAR_STYLE.SINGLE_QUOTED : SCALAR_STYLE.DOUBLE_QUOTED;
+}
+
+// js-yaml 5's own rules, with that one added before the last two (which
+// quote whatever still can't be written plain).
+const { quoteInvalidPlain, fallbackToDoubleQuoted } = DEFAULT_SCALAR_STYLE_RULES;
+const SCALAR_STYLE_RULES = [
+  ...Object.values(DEFAULT_SCALAR_STYLE_RULES).filter(
+    (rule) => rule !== quoteInvalidPlain && rule !== fallbackToDoubleQuoted,
+  ),
+  quoteYaml11Lookalikes,
+  quoteInvalidPlain,
+  fallbackToDoubleQuoted,
+];
+
+/**
+ * Parse one YAML document. Empty or comment-only text is no document
+ * (js-yaml 5's load refuses it; js-yaml 4 returned undefined), and two
+ * documents are an error.
+ */
+function loadOne(text: string): unknown {
+  const documents = loadAll(text, { schema: SCHEMA });
+  if (documents.length > 1)
+    throw new Error("expected a single document in the stream, but found more");
+  return documents[0];
+}
 
 const yamlEngine = {
   parse: (input: string): object => {
-    const data = yaml.load(input, { schema: SCHEMA });
+    const data = loadOne(input);
     if (data === null || data === undefined) return {};
     // A scalar or list has no keys to keep: reading it as {} would let the
     // next frontmatter write silently replace whatever the user wrote there.
@@ -25,7 +177,8 @@ const yamlEngine = {
     }
     return data;
   },
-  stringify: (data: object): string => yaml.dump(data, { schema: SCHEMA }),
+  stringify: (data: object): string =>
+    dump(data, { schema: SCHEMA, scalarStyleRules: SCALAR_STYLE_RULES }),
 };
 
 export interface ParsedFrontmatter {
@@ -120,7 +273,7 @@ export function parseFrontmatterValue(text: string): unknown {
   if (NULL_TEXT.has(t)) return null;
   let value: unknown;
   try {
-    value = yaml.load(t, { schema: SCHEMA });
+    value = loadOne(t);
   } catch {
     return t;
   }

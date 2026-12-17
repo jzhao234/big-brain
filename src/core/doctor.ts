@@ -1,4 +1,4 @@
-import { noteRepos, sameRepo, summaryHeading } from "./context.js";
+import { noteRepos, type RepoRef, sameRepo, summaryHeading } from "./context.js";
 import { ADDON_INSTALL, embeddingsAddOnInstalled } from "./embeddings.js";
 import {
   isGitRepo,
@@ -7,10 +7,11 @@ import {
   repoPrefix,
   uncommittedFiles,
 } from "./git.js";
+import type { NoteWrite } from "./note-writes.js";
 import { projectStatus } from "./projects.js";
 import type { DoctorFinding, Heading, Note } from "./types.js";
 import { fencedLines, nameKey, todayISO } from "./util.js";
-import { sameRank, type Vault } from "./vault.js";
+import { refNameKey, sameRank, type Vault } from "./vault.js";
 
 /** Lint the vault: broken links, duplicate names, stale projects, overdue tasks, hygiene. */
 /** When each line of a note was last committed (ms), by `git blame`. */
@@ -52,56 +53,14 @@ export function runDoctor(vault: Vault, lineTimes: LineTimes = blameNow): Doctor
   // Resolve links once and build inbound edges in one pass. Backlinks-per-note
   // repeatedly scans the vault and becomes cubic when name resolution is linear.
   const incoming = new Set<string>();
-  const ambiguous = new Set<string>();
   for (const note of notes) {
-    for (const link of note.links) {
-      const target = vault.resolveLink(link);
-      if (target) {
-        if (target.path !== note.path) incoming.add(target.path);
-        // Title and alias ties are reported once below as duplicate-name; a
-        // tie between bare filename stems (two `fleet.md` in different
-        // folders) is only visible from the link that hits it.
-        const candidates = vault.nameCandidates(link.target);
-        const best = candidates[0];
-        const tied = best ? candidates.filter((c) => sameRank(c, best)) : [];
-        const key = `${note.path}\0${nameKey(link.target)}`;
-        if (
-          activePaths.has(note.path) &&
-          best?.by === "stem" &&
-          tied.length > 1 &&
-          !ambiguous.has(key)
-        ) {
-          ambiguous.add(key);
-          findings.push({
-            severity: "warning",
-            rule: "ambiguous-link",
-            message: `[[${link.target}]] matches the filename of ${tied.length} notes (${tied.map((c) => c.note.path).join(", ")}) and resolves to ${best.note.path}; link by path or give the intended note that title or alias`,
-            path: note.path,
-          });
-        }
-      } else if (activePaths.has(note.path) && !isAttachmentTarget(link.target)) {
-        findings.push({
-          severity: "warning",
-          rule: "broken-link",
-          message: `[[${link.target}]] does not resolve to any note`,
-          path: note.path,
-        });
-      }
-    }
+    const found = linkFindings(vault, note, (target) => {
+      if (target.path !== note.path) incoming.add(target.path);
+    });
+    if (activePaths.has(note.path)) findings.push(...found);
   }
 
-  // Frontmatter that didn't parse: its metadata reads as empty, and rewrites
-  // that would re-serialize it refuse until the YAML is fixed.
-  for (const note of active) {
-    if (note.frontmatterError !== undefined) {
-      findings.push({
-        severity: "warning",
-        rule: "bad-frontmatter",
-        message: `Frontmatter doesn't parse (${note.frontmatterError}); its metadata is ignored until the YAML is fixed`,
-        path: note.path,
-      });
-    }
-  }
+  for (const note of active) findings.push(...frontmatterFindings(note));
 
   // Duplicate titles/aliases (ambiguous wikilink targets).
   const byName = new Map<string, string[]>();
@@ -118,38 +77,12 @@ export function runDoctor(vault: Vault, lineTimes: LineTimes = blameNow): Doctor
       findings.push({
         severity: "warning",
         rule: "duplicate-name",
-        message: `"${name}" is the title/alias of ${unique.length} notes: ${unique.join(", ")}`,
+        message: duplicateNameMessage(name, unique),
       });
     }
   }
 
-  // Repeated sibling headings (two "## Log" sections): append_note targets the
-  // first, so the second never receives entries. Repeats under different
-  // parents, such as the same sub-headings in every dated entry, are a normal
-  // structure and are not flagged.
-  for (const note of active) {
-    const counts = new Map<string, { text: string; count: number }>();
-    // Parents are identified by line, not text: two "## Log" sections are
-    // different parents even though they share a name.
-    const parents: Array<{ depth: number; line: number }> = [];
-    for (const h of note.headings) {
-      while (parents.length > 0 && parents[parents.length - 1]!.depth >= h.depth) parents.pop();
-      const key = `${parents[parents.length - 1]?.line ?? -1}\0${nameKey(h.text)}`;
-      const entry = counts.get(key) ?? { text: h.text, count: 0 };
-      entry.count++;
-      counts.set(key, entry);
-      parents.push({ depth: h.depth, line: h.line });
-    }
-    for (const { text: h, count } of counts.values()) {
-      if (count < 2) continue;
-      findings.push({
-        severity: "warning",
-        rule: "duplicate-heading",
-        message: `Heading "${h}" appears ${count} times in the same section; appends under it go to the first one, so merge or rename the others`,
-        path: note.path,
-      });
-    }
-  }
+  for (const note of active) findings.push(...headingFindings(note));
 
   // Semantic search is on but can't run: say so once here, since search
   // itself falls back quietly.
@@ -189,7 +122,7 @@ export function runDoctor(vault: Vault, lineTimes: LineTimes = blameNow): Doctor
   );
   const reported = new Set<string>();
   for (const [i, claim] of claims.entries()) {
-    const label = claim.ref.host ? `${claim.ref.host}/${claim.ref.path}` : claim.ref.path;
+    const label = repoLabel(claim.ref);
     if (reported.has(label)) continue;
     const holders = new Set([claim.path]);
     for (const other of claims.slice(i + 1)) {
@@ -200,7 +133,7 @@ export function runDoctor(vault: Vault, lineTimes: LineTimes = blameNow): Doctor
       findings.push({
         severity: "warning",
         rule: "shared-repo",
-        message: `${label} is listed under repos: by ${holders.size} notes (${[...holders].join(", ")}), so session context loads none of them; keep it in one note and use related_repos: in the others`,
+        message: sharedRepoMessage(label, [...holders]),
       });
     }
   }
@@ -294,6 +227,287 @@ export function runDoctor(vault: Vault, lineTimes: LineTimes = blameNow): Doctor
 
   const order = { error: 0, warning: 1, info: 2 };
   return findings.sort((a, b) => order[a.severity] - order[b.severity]);
+}
+
+/**
+ * Broken and ambiguous wikilinks in one note. `onResolved` sees the target of
+ * every link that resolves, so a vault-wide pass can collect inbound links
+ * without resolving each link twice.
+ */
+function linkFindings(
+  vault: Vault,
+  note: Note,
+  onResolved?: (target: Note) => void,
+  only?: (target: string) => boolean,
+): DoctorFinding[] {
+  const findings: DoctorFinding[] = [];
+  const ambiguous = new Set<string>();
+  for (const link of note.links) {
+    if (only && !only(link.target)) continue;
+    const target = vault.resolveLink(link);
+    if (target) {
+      onResolved?.(target);
+      // Title and alias ties are reported as duplicate-name; a tie between
+      // bare filename stems (two `fleet.md` in different folders) is only
+      // visible from the link that hits it.
+      const candidates = vault.nameCandidates(link.target);
+      const best = candidates[0];
+      const tied = best ? candidates.filter((c) => sameRank(c, best)) : [];
+      const key = nameKey(link.target);
+      if (best?.by === "stem" && tied.length > 1 && !ambiguous.has(key)) {
+        ambiguous.add(key);
+        findings.push({
+          severity: "warning",
+          rule: "ambiguous-link",
+          message: `[[${link.target}]] matches the filename of ${tied.length} notes (${tied.map((c) => c.note.path).join(", ")}) and resolves to ${best.note.path}; link by path or give the intended note that title or alias`,
+          path: note.path,
+        });
+      }
+    } else if (!isAttachmentTarget(link.target)) {
+      findings.push(brokenLink(note, link.target));
+    }
+  }
+  return findings;
+}
+
+function brokenLink(note: Note, target: string): DoctorFinding {
+  return {
+    severity: "warning",
+    rule: "broken-link",
+    message: `[[${target}]] does not resolve to any note`,
+    path: note.path,
+  };
+}
+
+/**
+ * Frontmatter that didn't parse: its metadata reads as empty, and rewrites
+ * that would re-serialize it refuse until the YAML is fixed.
+ */
+function frontmatterFindings(note: Note): DoctorFinding[] {
+  if (note.frontmatterError === undefined) return [];
+  return [
+    {
+      severity: "warning",
+      rule: "bad-frontmatter",
+      message: `Frontmatter doesn't parse (${note.frontmatterError}); its metadata is ignored until the YAML is fixed`,
+      path: note.path,
+    },
+  ];
+}
+
+/**
+ * Repeated sibling headings (two "## Log" sections): append_note targets the
+ * first, so the second never receives entries. Repeats under different
+ * parents, such as the same sub-headings in every dated entry, are a normal
+ * structure and are not flagged.
+ */
+function headingFindings(note: Note): DoctorFinding[] {
+  return repeatedHeadings(note).map((repeat) => headingFinding(note, repeat));
+}
+
+interface HeadingGroup {
+  text: string;
+  count: number;
+  /** Where the group sits, by text: the headings above it (outermost first) and its own text. */
+  path: string;
+}
+
+/** Each heading among its siblings, with how many siblings share its text. */
+function headingGroups(note: Note): HeadingGroup[] {
+  const groups = new Map<string, HeadingGroup>();
+  // Parents are identified by line, not text: two "## Log" sections are
+  // different parents even though they share a name.
+  const parents: Array<{ depth: number; line: number; text: string }> = [];
+  for (const h of note.headings) {
+    while (parents.length > 0 && parents[parents.length - 1]!.depth >= h.depth) parents.pop();
+    const id = `${parents[parents.length - 1]?.line ?? -1}\0${nameKey(h.text)}`;
+    const path = [...parents.map((p) => nameKey(p.text)), nameKey(h.text)].join("\0");
+    const group = groups.get(id) ?? { text: h.text, count: 0, path };
+    group.count++;
+    groups.set(id, group);
+    parents.push({ depth: h.depth, line: h.line, text: h.text });
+  }
+  return [...groups.values()];
+}
+
+/** Headings repeated among their siblings, with how many times. */
+function repeatedHeadings(note: Note): HeadingGroup[] {
+  return headingGroups(note).filter((g) => g.count > 1);
+}
+
+/**
+ * Repeated headings a write made worse. Sections have no identity that
+ * survives an edit (lines shift, sections are renamed, moved or deleted, and
+ * several can share a name), so each repeat in the new version is matched to
+ * a distinct group of the same text in the old version with at least as many
+ * copies; a repeat left unmatched gained copies. Taking repeats largest first
+ * and giving each any big enough group matches as many as possible (every
+ * group big enough for one is big enough for all smaller ones), so whether a
+ * write made things worse doesn't depend on where its sections went. Which
+ * repeat gets reported does: a repeat whose own place (same headings above,
+ * same text) has a big enough group goes first among equals and takes that
+ * group, so the repeat that grew is the one named.
+ */
+function worseHeadings(before: Note | undefined, after: Note): HeadingGroup[] {
+  if (after.archived) return [];
+  const was = before && !before.archived ? headingGroups(before) : [];
+  const now = headingGroups(after);
+  const fits = (old: HeadingGroup, g: HeadingGroup) =>
+    nameKey(old.text) === nameKey(g.text) && old.count >= g.count;
+  const local = (g: HeadingGroup) => was.some((o) => o.path === g.path && fits(o, g));
+  const repeats = now
+    .filter((g) => g.count > 1)
+    .sort((a, b) => b.count - a.count || Number(local(b)) - Number(local(a)));
+  const claimed = new Set<HeadingGroup>();
+  const worse = new Set<HeadingGroup>();
+  for (const g of repeats) {
+    const open = was.filter((o) => !claimed.has(o) && fits(o, g));
+    const pick =
+      open.filter((o) => o.path === g.path).sort((a, b) => a.count - b.count)[0] ??
+      open.sort((a, b) => a.count - b.count)[0];
+    if (pick) claimed.add(pick);
+    else worse.add(g);
+  }
+  return now.filter((g) => worse.has(g));
+}
+
+function headingFinding(note: Note, repeat: HeadingGroup): DoctorFinding {
+  return {
+    severity: "warning",
+    rule: "duplicate-heading",
+    message: `Heading "${repeat.text}" appears ${repeat.count} times in the same section; appends under it go to the first one, so merge or rename the others`,
+    path: note.path,
+  };
+}
+
+function duplicateNameMessage(name: string, paths: string[]): string {
+  return `"${name}" is the title/alias of ${paths.length} notes: ${paths.join(", ")}`;
+}
+
+function repoLabel(ref: RepoRef): string {
+  return ref.host ? `${ref.host}/${ref.path}` : ref.path;
+}
+
+function sharedRepoMessage(label: string, paths: string[]): string {
+  return `${label} is listed under repos: by ${paths.length} notes (${paths.join(", ")}), so session context loads none of them; keep it in one note and use related_repos: in the others`;
+}
+
+function noteNames(note: Note): Set<string> {
+  return new Set([note.title, ...note.aliases].map(nameKey));
+}
+
+/**
+ * The doctor findings that belong to one note, checked against the rest of
+ * the vault as it is now: its links, frontmatter and headings, and a title,
+ * alias or repository it shares with another note. An archived note has none,
+ * as in a full run.
+ */
+export function noteFindings(vault: Vault, note: Note): DoctorFinding[] {
+  if (note.archived) return [];
+  const findings = [
+    ...linkFindings(vault, note),
+    ...frontmatterFindings(note),
+    ...headingFindings(note),
+  ];
+  const others = (n: Note) => !n.archived && n.path !== note.path;
+  for (const name of noteNames(note)) {
+    const holders = vault
+      .notesNamed(name)
+      .filter(others)
+      .map((o) => o.path);
+    if (holders.length > 0) {
+      findings.push({
+        severity: "warning",
+        rule: "duplicate-name",
+        message: duplicateNameMessage(name, [note.path, ...holders]),
+        path: note.path,
+      });
+    }
+  }
+  for (const ref of noteRepos(note, "repos")) {
+    const holders = vault
+      .notes(false)
+      .filter((o) => others(o) && noteRepos(o, "repos").some((r) => sameRepo(ref, r)))
+      .map((o) => o.path);
+    if (holders.length > 0) {
+      findings.push({
+        severity: "warning",
+        rule: "shared-repo",
+        message: sharedRepoMessage(repoLabel(ref), [note.path, ...holders]),
+        path: note.path,
+      });
+    }
+  }
+  return findings;
+}
+
+/**
+ * Links that pointed at a note by a name it no longer has (a changed title or
+ * a removed alias) and now resolve to nothing, or only to a tie between
+ * filenames: in other notes, and in the note itself, whose own copy of such a
+ * link its earlier state can't show as new.
+ */
+function linksLeftBroken(vault: Vault, before: Note, after: Note): DoctorFinding[] {
+  const kept = noteNames(after);
+  const lost = new Set([...noteNames(before)].filter((name) => !kept.has(name)));
+  if (lost.size === 0) return [];
+  // Such a link resolved to this note by that name, so it was neither broken
+  // nor ambiguous before; now it may be either.
+  const byLostName = (target: string) => lost.has(refNameKey(target));
+  return vault.notes(false).flatMap((n) => linkFindings(vault, n, undefined, byLostName));
+}
+
+/**
+ * What a set of writes broke: findings on each written note that it didn't
+ * have before, plus links elsewhere that a rename or a removed alias left
+ * pointing at nothing. Problems a note already had are left to doctor, so an
+ * agent appending to an untidy note isn't told about it on every write.
+ */
+export function writeWarnings(writes: NoteWrite[]): DoctorFinding[] {
+  // Several writes to one note in a call (a daily note created, then logged
+  // to) compare its first state with its last.
+  const byPath = new Map<string, NoteWrite>();
+  for (const w of writes) {
+    const seen = byPath.get(w.after.path);
+    byPath.set(w.after.path, seen ? { ...seen, after: w.after } : w);
+  }
+  const key = (f: DoctorFinding) => `${f.rule}\0${f.path ?? ""}\0${f.message}`;
+  const warnings: DoctorFinding[] = [];
+  const reported = new Set<string>();
+  for (const { vault, before, after } of byPath.values()) {
+    const had = new Set((before ? noteFindings(vault, before) : []).map(key));
+    const found = [
+      ...noteFindings(vault, after).filter(
+        (f) => f.rule !== "duplicate-heading" && !had.has(key(f)),
+      ),
+      ...worseHeadings(before, after).map((r) => headingFinding(after, r)),
+      ...(before ? linksLeftBroken(vault, before, after) : []),
+    ];
+    for (const f of found) {
+      if (reported.has(key(f))) continue;
+      reported.add(key(f));
+      warnings.push(f);
+    }
+  }
+  return warnings;
+}
+
+const MAX_WRITE_WARNINGS = 10;
+
+/** Write warnings as text to show after a write's result, or undefined when there are none. */
+export function formatWriteWarnings(warnings: DoctorFinding[]): string | undefined {
+  if (warnings.length === 0) return undefined;
+  const lines = warnings.slice(0, MAX_WRITE_WARNINGS).map((f) => {
+    const hint =
+      f.rule === "broken-link"
+        ? " (link an existing note, or put text that isn't meant as a link in `backticks`)"
+        : "";
+    return `- ${f.rule}${f.path ? ` in ${f.path}` : ""}: ${f.message}${hint}`;
+  });
+  const more = warnings.length - lines.length;
+  if (more > 0) lines.push(`- …and ${more} more (run vault_health or \`big-brain doctor\`)`);
+  const count = warnings.length === 1 ? "a problem" : `${warnings.length} problems`;
+  return `Saved, but this write left ${count} that the vault's health check flags. Fix ${warnings.length === 1 ? "it" : "them"} now:\n${lines.join("\n")}`;
 }
 
 /**

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import yaml from "js-yaml";
+import { load } from "js-yaml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AGENTS,
@@ -137,7 +137,7 @@ describe("renderSkill", () => {
     );
     render();
     expect(parseFrontmatter(read("claude", "duty")).data["disable-model-invocation"]).toBe(true);
-    expect(yaml.load(read("codex", "duty", "agents/openai.yaml"))).toEqual({
+    expect(load(read("codex", "duty", "agents/openai.yaml"))).toEqual({
       policy: { allow_implicit_invocation: false },
     });
     const agy = parseFrontmatter(read("agy", "duty")).data;

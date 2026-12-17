@@ -1,5 +1,5 @@
 import path from "node:path";
-import yaml from "js-yaml";
+import { dump } from "js-yaml";
 import type { Note } from "./types.js";
 import type { Vault } from "./vault.js";
 
@@ -82,7 +82,7 @@ function displayValue(value: unknown): string {
   else if (Array.isArray(value) && value.every((v) => v === null || typeof v !== "object")) {
     text = value.map((v) => (v === null || v === undefined ? "" : String(v))).join(", ");
   } else {
-    text = yaml.dump(value, { flowLevel: 0, lineWidth: -1 }).trim();
+    text = dump(value, { flowLevel: 0, lineWidth: -1 }).trim();
   }
   return text.length > MAX_PROPERTY_CHARS ? `${text.slice(0, MAX_PROPERTY_CHARS - 1)}…` : text;
 }

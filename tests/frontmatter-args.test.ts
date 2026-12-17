@@ -99,3 +99,59 @@ describe("frontmatter assignments applied to a note", () => {
     expect(fm).not.toHaveProperty("area");
   });
 });
+
+describe("frontmatter on js-yaml 5 reads and writes as on js-yaml 4", () => {
+  let dir: string;
+  let vault: Vault;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-yaml5-"));
+    initVault(dir, { name: "YAML" });
+    vault = new Vault(dir);
+  });
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const note = (body: string) => {
+    fs.writeFileSync(path.join(dir, "notes", "Y.md"), body);
+    vault.refresh();
+    return vault.get("notes/Y.md")!;
+  };
+
+  it("reads an empty or comment-only block as no keys, and can still write it", () => {
+    for (const block of ["", "\n", "# just a comment\n"]) {
+      const y = note(`---\n${block}---\n# Y\n`);
+      expect(y.frontmatterError).toBeUndefined();
+      expect(y.frontmatter).toEqual({});
+    }
+    vault.updateFrontmatter("notes/Y.md", { status: "active" });
+    expect(vault.get("notes/Y.md")!.frontmatter).toEqual({ status: "active" });
+  });
+
+  it("keeps js-yaml 4's numbers and mapping keys", () => {
+    const y = note(
+      "---\naliases: [0b10]\nhex: +0x1F\nhalf: -.5\nlookup: {? [a, b]: value}\nday: 2026-01-05\n---\n",
+    );
+    expect(y.frontmatterError).toBeUndefined();
+    expect(y.frontmatter).toEqual({
+      aliases: [2],
+      hex: 31,
+      half: "-.5",
+      lookup: { "a,b": "value" },
+      day: "2026-01-05",
+    });
+  });
+
+  it("keeps a long sequence key whole and reads -0 as 0", () => {
+    const items = Array.from({ length: 21 }, (_, i) => i + 1);
+    const y = note(`---\nlookup: {? [${items.join(", ")}]: value}\nzero: -0\n---\n`);
+    expect(y.frontmatter).toEqual({ lookup: { [items.join(",")]: "value" }, zero: 0 });
+    expect(Object.is(y.frontmatter.zero, -0)).toBe(false);
+  });
+
+  it("keeps quotes js-yaml 4 wrote when another key changes", () => {
+    const block = "answer: 'no'\nat: '12:30'\nnote: '-tbd'\nday: 2026-01-05\n";
+    note(`---\n${block}---\n# Y\n`);
+    vault.updateFrontmatter("notes/Y.md", { status: "active" });
+    const raw = fs.readFileSync(path.join(dir, "notes", "Y.md"), "utf8");
+    expect(raw).toBe(`---\n${block}status: active\n---\n# Y\n`);
+  });
+});

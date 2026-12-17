@@ -2,10 +2,11 @@ import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getDailyNote, logToDaily } from "../core/daily.js";
-import { runDoctorAsync } from "../core/doctor.js";
+import { formatWriteWarnings, runDoctorAsync, writeWarnings } from "../core/doctor.js";
 import { hybridSearch } from "../core/embeddings.js";
 import { commitAs } from "../core/git.js";
 import { DEFAULT_HISTORY, noteDiff, noteHistory, versionLine } from "../core/history.js";
+import { recordNoteWrites } from "../core/note-writes.js";
 import { renderOverview, vaultOverview } from "../core/overview.js";
 import { createProject, listProjects, setProjectStatus } from "../core/projects.js";
 import { relatedNotes } from "../core/related.js";
@@ -77,6 +78,14 @@ function toolError(s: string) {
 
 function json(v: unknown) {
   return text(JSON.stringify(v, null, 2));
+}
+
+/** A tool result with write warnings added as a second text block. */
+function withWarnings(result: unknown, warnings: string | undefined): unknown {
+  if (warnings === undefined) return result;
+  const r = result as { content?: unknown; isError?: boolean };
+  if (r.isError === true || !Array.isArray(r.content)) return result;
+  return { ...r, content: [...r.content, { type: "text" as const, text: warnings }] };
 }
 
 function renderNote(note: Note): string {
@@ -159,10 +168,19 @@ export function buildServer(vault: Vault, options: ServerOptions = {}): McpServe
     cb: ToolCallback,
   ) => RegisteredTool;
   // A read-only vault lists only the tools that read: a client never sees a
-  // write it can't make. Anything not marked read-only counts as a write.
+  // write it can't make. Anything not marked read-only counts as a write, and
+  // its result says what the write broke (a link to no note, a second "## Log"),
+  // so the agent can fix it in the same session instead of a later check
+  // failing on it.
   const tool = ((name: string, config: { annotations?: ToolAnnotations }, cb: ToolCallback) => {
-    if (vault.readOnly && config.annotations?.readOnlyHint !== true) return undefined;
-    return register(name, config, (...args) => commitAs(caller(), () => cb(...args)));
+    const reads = config.annotations?.readOnlyHint === true;
+    if (vault.readOnly && !reads) return undefined;
+    const run = (...args: unknown[]) => commitAs(caller(), () => cb(...args));
+    if (reads) return register(name, config, run);
+    return register(name, config, async (...args) => {
+      const { result, writes } = await recordNoteWrites(() => run(...args));
+      return withWarnings(result, formatWriteWarnings(writeWarnings(writes)));
+    });
   }) as unknown as typeof server.registerTool;
 
   tool(

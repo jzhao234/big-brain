@@ -6,6 +6,7 @@ import { folderTypeMap, loadConfig } from "./config.js";
 import { stringifyNote } from "./frontmatter.js";
 import { autoCommit } from "./git.js";
 import { type NoteVersion, noteState, type RevertSource, versionText } from "./history.js";
+import { noteWritten } from "./note-writes.js";
 import { parseNote } from "./parse.js";
 import { SearchIndex } from "./search.js";
 import type { BrainConfig, Note, NoteLink, SearchOptions, SearchResult } from "./types.js";
@@ -270,8 +271,14 @@ export class Vault {
    */
   nameCandidates(ref: string): NameMatch[] {
     if (this.byPath(ref)) return [];
-    const key = nameKey(cleanRef(ref).replace(/\.md$/, ""));
-    return [...(this.names().get(key) ?? [])];
+    return [...(this.names().get(refNameKey(ref)) ?? [])];
+  }
+
+  /** Notes whose title or an alias is this name (case-insensitive), archived ones included. */
+  notesNamed(name: string): Note[] {
+    return (this.names().get(nameKey(name)) ?? [])
+      .filter((m) => m.by === "name")
+      .map((m) => m.note);
   }
 
   private byPath(ref: string): Note | undefined {
@@ -386,9 +393,10 @@ export class Vault {
           throw new Error(`Note already exists: ${rel} (pass overwrite to replace it)`);
         }
         const previous = exists ? fs.readFileSync(abs, "utf8") : undefined;
+        const replaced = previous === undefined ? undefined : this.parseFile(rel, abs, previous);
         // The file itself, not the vault's view of it: one the vault doesn't
         // list (an ignored folder, another letter case) may still be locked.
-        if (previous !== undefined) assertUnlocked(this.parseFile(rel, abs, previous));
+        if (replaced !== undefined) assertUnlocked(replaced);
         atomicWriteFile(abs, content);
         const created = this.reloadPath(rel);
         if (!created) {
@@ -401,6 +409,7 @@ export class Vault {
           }
           throw new Error(`${rel} is ignored by the vault; choose another title or folder`);
         }
+        noteWritten(this, replaced, created);
         return created;
       });
     }
@@ -435,6 +444,7 @@ export class Vault {
       atomicWriteFile(note.absPath, crlf ? next.replace(/\n/g, "\r\n") : next);
       const reloaded = this.reloadPath(notePath);
       if (!reloaded) throw new Error(`Failed to read back updated note: ${notePath}`);
+      noteWritten(this, note, reloaded);
       return reloaded;
     });
     this.commit(`big-brain: ${operation} ${updated.path}`, [updated.path]);
@@ -604,6 +614,7 @@ export class Vault {
       atomicWriteFile(note.absPath, source.bytes);
       const reloaded = this.reloadPath(notePath);
       if (!reloaded) throw new Error(`Failed to read back reverted note: ${notePath}`);
+      noteWritten(this, note, reloaded);
       return reloaded;
     });
     const { version, blob } = source!;
@@ -785,6 +796,10 @@ export class Vault {
       this.refresh();
       throw err;
     }
+    for (const file of added) {
+      const note = this.notesByPath.get(toPosix(file.rel));
+      if (note) noteWritten(this, undefined, note);
+    }
     if (added.length > 0) {
       // git hashes every byte it stages: allow 10 s, plus a second per 50 MB
       // and per 500 files.
@@ -882,6 +897,11 @@ export function sameRank(a: NameMatch, b: NameMatch): boolean {
 
 function cleanRef(ref: string): string {
   return toPosix(ref.trim()).replace(/^\.\//, "");
+}
+
+/** The name a reference looks up (`./Fleet.md` and `fleet` both look up "fleet"). */
+export function refNameKey(ref: string): string {
+  return nameKey(cleanRef(ref).replace(/\.md$/, ""));
 }
 
 const warned = new Set<string>();
