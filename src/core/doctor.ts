@@ -336,46 +336,34 @@ function repeatedHeadings(note: Note): HeadingGroup[] {
 }
 
 /**
- * Repeated headings a write made worse. Each repeat in the new version is
- * matched to a group at the same place in the old one (same headings above
- * it, same text) with at least as many copies; several groups can share a
- * place (two "## Work" sections), so they're matched as a pool, smallest
- * sufficient count first. A repeat whose place has no such group gained
- * copies. One whose place didn't exist before (its section was renamed or
- * moved) is matched the same way against old groups whose place is gone.
- * Lines shifting, parents renamed and repeats removed elsewhere therefore
- * don't count; a new or grown repeat always does.
+ * Repeated headings a write made worse, by matching the new version's
+ * repeats to the old version's groups in two passes. First by place (same
+ * headings above, same text): several groups can share a place (two "## Work"
+ * sections), so they're a pool, and each repeat claims the smallest old count
+ * at least as large as its own. Then a repeat left over (its section was
+ * renamed or moved, or its place has no big enough group) may claim any old
+ * group of the same text that nothing claimed. A repeat that claims nothing
+ * gained copies. Lines shifting, sections renamed, moved or deleted, and
+ * repeats removed elsewhere therefore don't count; a new or grown repeat
+ * always does.
  */
 function worseHeadings(before: Note | undefined, after: Note): HeadingGroup[] {
   if (after.archived) return [];
   const was = before && !before.archived ? headingGroups(before) : [];
   const now = headingGroups(after);
-  const nowPaths = new Set(now.map((g) => g.path));
-  const pools = new Map<string, number[]>();
-  const vanished: HeadingGroup[] = [];
-  for (const g of was) {
-    if (nowPaths.has(g.path)) pools.set(g.path, [...(pools.get(g.path) ?? []), g.count]);
-    else vanished.push(g);
-  }
-  for (const pool of pools.values()) pool.sort((a, b) => a - b);
-  vanished.sort((a, b) => a.count - b.count);
-  const claim = (pool: number[], count: number) => {
-    const i = pool.findIndex((c) => c >= count);
-    if (i !== -1) pool.splice(i, 1);
-    return i !== -1;
+  const claimed = new Set<HeadingGroup>();
+  const claim = (g: HeadingGroup, fits: (old: HeadingGroup) => boolean) => {
+    const old = was
+      .filter((o) => !claimed.has(o) && fits(o) && o.count >= g.count)
+      .sort((a, b) => a.count - b.count)[0];
+    if (old) claimed.add(old);
+    return old !== undefined;
   };
-  const worse = new Set<HeadingGroup>();
-  const unplaced: HeadingGroup[] = [];
-  for (const g of now.filter((r) => r.count > 1).sort((a, b) => a.count - b.count)) {
-    const pool = pools.get(g.path);
-    if (pool === undefined) unplaced.push(g);
-    else if (!claim(pool, g.count)) worse.add(g);
-  }
-  for (const g of unplaced) {
-    const i = vanished.findIndex((v) => nameKey(v.text) === nameKey(g.text) && v.count >= g.count);
-    if (i === -1) worse.add(g);
-    else vanished.splice(i, 1);
-  }
+  const repeats = now.filter((g) => g.count > 1).sort((a, b) => a.count - b.count);
+  const unplaced = repeats.filter((g) => !claim(g, (o) => o.path === g.path));
+  const worse = new Set(
+    unplaced.filter((g) => !claim(g, (o) => nameKey(o.text) === nameKey(g.text))),
+  );
   return now.filter((g) => worse.has(g));
 }
 
