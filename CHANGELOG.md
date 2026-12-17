@@ -2,6 +2,12 @@
 
 All notable changes to big-brain. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) (below 1.0, a minor version may change behavior).
 
+## Unreleased
+
+### Fixed
+
+- The add-on install advice for a source checkout (in `doctor` and the docs) no longer says `--package-lock=false`, which re-resolved every other dependency, so a checkout's Biome and TypeScript drifted from the lockfile and its lint could fail. It's now `npm install --no-save @huggingface/transformers@^3.8.1`. The advice, the README and CONTRIBUTING also say what to do when installing sharp fails because a system-wide libvips was found: rerun with `SHARP_IGNORE_GLOBAL_LIBVIPS=1`.
+
 ## 0.6.2 (2026-12-17)
 
 ### Added

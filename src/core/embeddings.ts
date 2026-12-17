@@ -43,9 +43,13 @@ let cachedProvider: EmbeddingProvider | undefined;
 
 const ADDON = "@huggingface/transformers";
 
-/** How to install the add-on, for messages. */
+/**
+ * How to install the add-on, for messages. A source checkout installs it with
+ * its lockfile in force (`--no-save` alone keeps package.json and the lockfile
+ * unchanged); `--package-lock=false` would re-resolve every other dependency.
+ */
 export const ADDON_INSTALL =
-  "global install: `npm install -g @huggingface/transformers@^3.8.1`; source checkout: `npm install --no-save --package-lock=false @huggingface/transformers@^3.8.1`";
+  "global install: `npm install -g @huggingface/transformers@^3.8.1`; source checkout: `npm install --no-save @huggingface/transformers@^3.8.1`; if installing sharp fails, rerun with `SHARP_IGNORE_GLOBAL_LIBVIPS=1` in front";
 
 /**
  * The semantic layer's add-on isn't installed. Not a failure: search and
