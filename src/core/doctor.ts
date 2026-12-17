@@ -305,62 +305,76 @@ function headingFindings(note: Note): DoctorFinding[] {
   return repeatedHeadings(note).map((repeat) => headingFinding(note, repeat));
 }
 
-interface HeadingRepeat {
+interface HeadingGroup {
   text: string;
   count: number;
-  /** The texts of the headings above it, outermost first. */
-  path: string;
+  /**
+   * Where the group sits, by text: the headings above it (outermost first),
+   * its own text, and which of the groups with that same path it is.
+   */
+  key: string;
 }
 
-/** Headings repeated among their siblings, with how many times and where. */
-function repeatedHeadings(note: Note): HeadingRepeat[] {
-  const counts = new Map<string, HeadingRepeat>();
+/** Each heading among its siblings, with how many siblings share its text. */
+function headingGroups(note: Note): HeadingGroup[] {
+  const groups = new Map<string, HeadingGroup & { path: string }>();
   // Parents are identified by line, not text: two "## Log" sections are
   // different parents even though they share a name.
   const parents: Array<{ depth: number; line: number; text: string }> = [];
   for (const h of note.headings) {
     while (parents.length > 0 && parents[parents.length - 1]!.depth >= h.depth) parents.pop();
-    const key = `${parents[parents.length - 1]?.line ?? -1}\0${nameKey(h.text)}`;
-    const path = parents.map((p) => nameKey(p.text)).join("\0");
-    const entry = counts.get(key) ?? { text: h.text, count: 0, path };
-    entry.count++;
-    counts.set(key, entry);
+    const id = `${parents[parents.length - 1]?.line ?? -1}\0${nameKey(h.text)}`;
+    const path = [...parents.map((p) => nameKey(p.text)), nameKey(h.text)].join("\0");
+    const group = groups.get(id) ?? { text: h.text, count: 0, key: "", path };
+    group.count++;
+    groups.set(id, group);
     parents.push({ depth: h.depth, line: h.line, text: h.text });
   }
-  return [...counts.values()].filter((c) => c.count > 1);
+  const seen = new Map<string, number>();
+  return [...groups.values()].map(({ path, ...g }) => {
+    const n = seen.get(path) ?? 0;
+    seen.set(path, n + 1);
+    return { ...g, key: `${path}\0${n}` };
+  });
+}
+
+/** Headings repeated among their siblings, with how many times. */
+function repeatedHeadings(note: Note): HeadingGroup[] {
+  return headingGroups(note).filter((g) => g.count > 1);
 }
 
 /**
- * Repeated headings a write made worse. Sections have no identity that
- * survives an edit (lines shift; parents can share a name or be renamed), so
- * this counts, for each heading text, the extra copies across the whole note
- * (a heading appearing 3 times among siblings is 2 extra), and reports a text
- * whose count of extras grew. Of its repeats, those not found unchanged in the
- * earlier version are listed, or all of them if every one moved.
+ * Repeated headings a write made worse. Each repeat in the new version is
+ * matched to the same place in the old one (same headings above it, same
+ * text) and reported if it has more copies than it had there. A repeat with no
+ * such place (its section was renamed or moved) is matched instead to a vanished
+ * section's repeat of the same text with at least as many copies, and
+ * reported only if there is none. Lines shifting, parents renamed and repeats
+ * removed elsewhere therefore don't count; a new or grown repeat always does.
  */
-function worseHeadings(before: Note | undefined, after: Note): HeadingRepeat[] {
-  const extras = (repeats: HeadingRepeat[]) => {
-    const byText = new Map<string, number>();
-    for (const r of repeats) {
-      byText.set(nameKey(r.text), (byText.get(nameKey(r.text)) ?? 0) + r.count - 1);
-    }
-    return byText;
-  };
-  const was = before && !before.archived ? repeatedHeadings(before) : [];
-  const now = after.archived ? [] : repeatedHeadings(after);
-  const wasExtras = extras(was);
-  const unchanged = new Set(was.map((r) => `${r.path}\0${nameKey(r.text)}\0${r.count}`));
-  const worse: HeadingRepeat[] = [];
-  for (const [text, count] of extras(now)) {
-    if (count <= (wasExtras.get(text) ?? 0)) continue;
-    const repeats = now.filter((r) => nameKey(r.text) === text);
-    const changed = repeats.filter((r) => !unchanged.has(`${r.path}\0${text}\0${r.count}`));
-    worse.push(...(changed.length > 0 ? changed : repeats));
+function worseHeadings(before: Note | undefined, after: Note): HeadingGroup[] {
+  if (after.archived) return [];
+  const was = before && !before.archived ? headingGroups(before) : [];
+  const wasAt = new Map(was.map((g) => [g.key, g]));
+  const nowKeys = new Set(headingGroups(after).map((g) => g.key));
+  // Old groups whose place no longer exists, for repeats that moved.
+  const vanished = was.filter((g) => !nowKeys.has(g.key)).sort((a, b) => a.count - b.count);
+  const worse: HeadingGroup[] = [];
+  const unplaced: HeadingGroup[] = [];
+  for (const g of repeatedHeadings(after)) {
+    const old = wasAt.get(g.key);
+    if (old === undefined) unplaced.push(g);
+    else if (g.count > old.count) worse.push(g);
+  }
+  for (const g of unplaced) {
+    const i = vanished.findIndex((v) => nameKey(v.text) === nameKey(g.text) && v.count >= g.count);
+    if (i === -1) worse.push(g);
+    else vanished.splice(i, 1);
   }
   return worse;
 }
 
-function headingFinding(note: Note, repeat: { text: string; count: number }): DoctorFinding {
+function headingFinding(note: Note, repeat: HeadingGroup): DoctorFinding {
   return {
     severity: "warning",
     rule: "duplicate-heading",

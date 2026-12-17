@@ -323,6 +323,20 @@ describe("write warning edge cases", () => {
     expect(more.blocks[1]).not.toContain("appears 3 times");
   });
 
+  it("judges each section's repeats on their own when edits pull both ways", async () => {
+    const body = (old: number, now: number) =>
+      `# A\n\n## Old\n\n${"### Log\n\n".repeat(old)}## New\n\n${"### Log\n\n".repeat(now)}`;
+    write("notes/A.md", body(3, 1));
+    const client = await connect();
+    const evened = await call(client, "replace_note_body", { ref: "A", body: body(2, 2) });
+    expect(evened.blocks).toHaveLength(2);
+    expect(evened.blocks[1]).toContain('Heading "Log" appears 2 times');
+    expect(evened.blocks[1]!.match(/duplicate-heading/g)).toHaveLength(1);
+    const shifted = await call(client, "replace_note_body", { ref: "A", body: body(1, 3) });
+    expect(shifted.blocks[1]).toContain('Heading "Log" appears 3 times');
+    expect(shifted.blocks[1]!.match(/duplicate-heading/g)).toHaveLength(1);
+  });
+
   it("flags a link a removed alias leaves tied between two filenames", async () => {
     write("notes/A.md", "---\naliases: [Target]\n---\n# A\n\nSee [[Target]].\n");
     write("a/Target.md", "---\ntitle: One\n---\n# One\n");
