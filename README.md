@@ -13,20 +13,29 @@ Each AI tool keeps its own private memory of you, and none of them share it. big
 
 ## 60-second start
 
+You need Node 22.12 or newer. Then run:
+
 ```bash
 npx @jzhao234/big-brain setup
 ```
 
-That one command installs big-brain, creates a vault at `~/brain`, connects Claude Code, Codex, and Antigravity (`agy`) if you have them (MCP server plus the `/brain`, `/capture`, and `/weekly` skills), and prints the config to paste into Claude Desktop or Cursor. Pass a folder to use a different one, such as your Obsidian vault: `npx @jzhao234/big-brain setup ~/Obsidian`. It's safe to run again (anything already set up is left alone), and `--dry-run` shows the plan without changing anything.
+That one command installs big-brain, creates a vault at `~/brain`, connects Claude Code, Codex, and Antigravity (`agy`) if you have them (MCP server plus the brain, capture, and weekly skills: `/brain` in Claude Code and agy, `$brain` in Codex), and prints the config to paste into Claude Desktop or Cursor. Pass a folder to use a different one, such as your Obsidian vault: `npx @jzhao234/big-brain setup ~/Obsidian`. It's safe to run again (anything already set up is left alone), and `--dry-run` shows the plan without changing anything.
 
-Then restart your assistant and ask *"what am I working on?"* or *"capture: call the dentist on Friday"*. Other clients, and browser chats like claude.ai and ChatGPT, are covered in [Connect your AI tools](#connect-your-ai-tools).
+Then:
 
-Prefer to do it by hand? These three lines are what `setup` does for Claude Code:
+1. **Restart your assistant** and ask *"what am I working on?"* or *"capture: call the dentist on Friday"*.
+2. **Add the `export BIG_BRAIN_VAULT=...` line that setup prints** to your shell profile, so `big-brain` commands find the vault from any folder.
+3. **Seed it (optional).** Paste the prompt in [`prompts/seed-interview.md`](prompts/seed-interview.md) into ChatGPT, Claude or Gemini, save each answer in the vault's `inbox/`, and ask your assistant to *"triage my inbox"*. See [Seed it from your existing AI history](#seed-it-from-your-existing-ai-history).
+
+Other clients, and browser chats like claude.ai and ChatGPT, are covered in [Connect your AI tools](#connect-your-ai-tools).
+
+Prefer to do it by hand? These four lines are what `setup` does for Claude Code:
 
 ```bash
 npm install -g @jzhao234/big-brain
 big-brain init ~/brain
 claude mcp add --scope user big-brain -- big-brain-mcp --vault ~/brain
+big-brain install-skills
 ```
 
 **Already use Obsidian?** big-brain reads an existing vault as is: no config file, no migration, and none of your notes change until you ask (`setup` writes nothing into it either). Once semantic search's add-on is installed, searching keeps its index in a `.bigbrain/` cache folder that ignores itself in git. Add a `brain.config.json` later to map your folder names, one entry per folder (for example, `"folders": {"projects": "Projects", "inbox": "Inbox"}`), so projects and captures land where you keep them. See [docs/vault-spec.md](docs/vault-spec.md).
@@ -36,17 +45,20 @@ claude mcp add --scope user big-brain -- big-brain-mcp --vault ~/brain
 - **Plain markdown files.** No database and no lock-in. Open the vault in Obsidian, grep it, or put it in git.
 - **An MCP server with 27 tools:** search, capture, daily logs, projects, tasks, the link graph, related notes, note history, and a vault health check.
 - **A CLI for humans:** `big-brain status`, `big-brain capture`, `big-brain tasks`, and more.
-- **Skills for Claude Code, Codex, and Antigravity** (`/brain`, `/capture`, `/weekly`), installed with one command.
+- **A read-only web UI.** `big-brain ui` shows the vault as a graph, a folder tree and a link matrix, with each note's history. See [See it: the web UI](#see-it-the-web-ui).
+- **Skills for Claude Code, Codex, and Antigravity** (`/brain`, `/capture`, `/weekly`; `$brain` and so on in Codex), installed with one command.
 - **Projects as the unit of work.** Each project is one file with a goal, checkbox tasks, and a running log.
 - **Deterministic retrieval first:** fuzzy full-text search with title boosting, `[[wikilink]]` backlinks, tags, and frontmatter filters. No API keys, and it works offline.
 - **Local semantic search, on by default.** Install its add-on (`@huggingface/transformers`) and a small on-device model adds meaning-based matches, fused with full-text search by Reciprocal Rank Fusion; without the add-on, search is full-text and nothing fails. Paraphrases match, exact terms still count, and nothing leaves your machine. It also powers `related_notes`. See [docs/vault-spec.md](docs/vault-spec.md#search--embeddings-hybrid-retrieval).
 - **Optional git auto-commit and push.** Turn on `git.autoCommit` and every note write from any tool commits only the files it touched; add `git.autoPush` to push in the background so your other machines stay in sync. A git failure never blocks a save: if the commit fails the note is still saved, and if the push fails the commit stays local until the next push. Each commit names the assistant that made it as git's committer (you stay the author), and `note_history`, `diff_note` and `revert_note` let any assistant see who changed a note, what changed, and put it back.
 - **Limits for web clients.** Serve a connection read-only, limit it to named folders (`/mcp/personal` sees only what its scope includes), or lock a single note with `locked: true`. See [docs/mcp-setup.md](docs/mcp-setup.md#read-only-and-scoped-connections).
-- **Edits that don't damage notes.** Writes are atomic and locked per note, keep each note's line endings, never land inside code blocks or frontmatter, refuse to rewrite frontmatter they can't parse, and refuse to write anywhere that resolves outside the vault (such as through a symlink). [docs/vault-spec.md](docs/vault-spec.md#known-limits) lists the edge cases these don't cover.
+- **Edits that don't damage notes.** Writes are atomic and locked per note, keep each note's line endings, never append inside a code block or frontmatter, refuse to rewrite frontmatter they can't parse, and refuse to write anywhere that resolves outside the vault (such as through a symlink). [docs/vault-spec.md](docs/vault-spec.md#known-limits) lists the edge cases these don't cover.
 
-Requires Node 22.12 or newer. big-brain is pre-1.0: it's used daily, but minor versions may still change behavior; see the [changelog](CHANGELOG.md).
+big-brain is pre-1.0: it's used daily, but minor versions may still change behavior; see the [changelog](CHANGELOG.md).
 
 ## Install
+
+`setup` above does all of this for you; these are the manual steps. Requires Node 22.12 or newer.
 
 ```bash
 npm install -g @jzhao234/big-brain
@@ -64,6 +76,8 @@ big-brain index --vault ~/brain   # optional: build the index now rather than on
 To work on big-brain itself, install from source instead: `git clone https://github.com/jzhao234/big-brain.git && cd big-brain && npm install && npm run build && npm link`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Quickstart
+
+If you ran `setup`, your vault and skills are already in place. By hand:
 
 ```bash
 big-brain init ~/brain --name "My Brain"   # scaffold a vault
@@ -87,6 +101,13 @@ claude mcp add --scope user big-brain -- big-brain-mcp --vault ~/brain
 claude mcp list        # expect: big-brain ... ✔ Connected
 ```
 
+**Codex**
+
+```bash
+codex mcp add big-brain -- big-brain-mcp --vault ~/brain
+codex mcp list         # expect: big-brain ... enabled
+```
+
 **Antigravity CLI (`agy`)**
 
 ```bash
@@ -94,14 +115,14 @@ agy mcp add big-brain -- big-brain-mcp --vault ~/brain
 agy mcp list           # expect: big-brain  stdio  enabled  ...
 ```
 
-**Claude Desktop / Cursor / other MCP clients:** add to the MCP config (e.g. `claude_desktop_config.json`). Use an **absolute** command path: GUI apps are launched without your shell's `PATH`, so a bare `big-brain-mcp` may not resolve (run `which big-brain-mcp` to get it).
+**Claude Desktop / Cursor / other MCP clients:** add to the MCP config (e.g. `claude_desktop_config.json`). `setup` prints this block with the right paths filled in. By hand, use **absolute** paths for both Node and the server: GUI apps are launched without your shell's `PATH`, so neither a bare `big-brain-mcp` nor its `#!/usr/bin/env node` line may resolve (`which node` and `which big-brain-mcp` print them).
 
 ```json
 {
   "mcpServers": {
     "big-brain": {
-      "command": "/absolute/path/to/big-brain-mcp",
-      "args": ["--vault", "/absolute/path/to/brain"]
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/big-brain-mcp", "--vault", "/absolute/path/to/brain"]
     }
   }
 }
@@ -244,7 +265,7 @@ How it stays safe:
 - **Links, not copies.** Edit a skill or script in the vault (or through the link) and every machine has it after `git pull`. Everything else in `~/.claude` / `~/.codex` (other skills, history, credentials) is never touched.
 - **Nothing unmanaged is replaced unless you say so.** A file in the way is reported; `--replace` moves it to a timestamped backup under `~/.local/state/big-brain/backups` (outside every agent folder, so a backed-up skill is never picked up) with a restore manifest, then links the vault's.
 - **Settings merge three ways.** big-brain remembers what it applied on each machine: a value you edited locally is reported, not overwritten (`--replace` takes the vault's); a value you never touched follows the vault; a key dropped from the vault is removed only if it wasn't edited. A setting whose shape changes (an object here where the vault now wants a single value, or the other way round) is reported and left whole until `--replace`. Claude hooks are matched by event, matcher, and command, so changing a timeout updates the hook instead of registering it twice. TOML is edited line by line (comments, trust entries and hook hashes stay put), and any edit that would change more than the managed keys is refused.
-- **Plan first, then write, and roll back on failure.** Every link and settings change is validated before the first write; a refusal leaves the machine untouched, and if a step still fails midway the steps already done are undone (if even that fails, nothing is deleted and the error says where the originals are). Nothing is written through a symlinked folder, and a settings file kept as a symlink (e.g. in a dotfiles repo) stays a symlink. `--prune` removes links whose vault file was deleted.
+- **Plan first, then write, and roll back on failure.** For each agent, every link and settings change is validated before the first write; a refusal leaves that agent's setup untouched (agents named together install one after another, so an earlier one stays installed), and if a step still fails midway the steps already done are undone (if even that fails, nothing is deleted and the error says where the originals are). Nothing is written through a symlinked folder, and a settings file kept as a symlink (e.g. in a dotfiles repo) stays a symlink. `--prune` removes links whose vault file was deleted.
 - **`save` refuses known secret and state files.** Whole settings files, `.credentials.json`, `auth.json`, `.env` files, history, sessions, caches and databases are refused, whatever their capitals; save individual settings with `--setting`. It doesn't inspect contents, so review the files and `--setting` values you save (an `env.API_KEY` setting would be copied as is).
 - **Codex hooks stay local.** Codex asks you to trust each hook on each machine, so hook registrations are not managed for Codex. Claude Code users: review new hooks with `/hooks`. Status warns when Codex's `AGENTS.override.md` overrides `AGENTS.md`.
 - **Git hooks apply to every repository.** Hooks in `agents/git-hooks/` (named after the hook: `pre-commit`, `pre-push`…, and executable) are linked into the folder the global `core.hooksPath` names, so every repository on the machine runs them, whichever person or agent commits. When `core.hooksPath` is unset, big-brain uses `~/.config/git/hooks` (under `$XDG_CONFIG_HOME` when set) and sets it, but only once a hook links. A relative `core.hooksPath` is reported, never changed. With `core.hooksPath` set, git skips each repository's own `.git/hooks`, so a hook here should run the repository's hook of the same name itself (`$(git rev-parse --git-common-dir)/hooks/<name>`). A repository that sets its own `core.hooksPath` (husky, lefthook) skips these hooks. They come with a full `agents install`, not when you name agents.
@@ -291,7 +312,7 @@ A line only Codex needs.
 
 ## Use it on multiple machines
 
-The vault is a git repo, so this is just git: **clone it on each machine, and each machine runs its own `big-brain-mcp` against its own clone.** Git keeps them in sync.
+Make the vault a git repo with a remote (`setup` and `init` don't do this: run `git init`, add a remote, and push), and from then on this is just git: **clone it on each machine, and each machine runs its own `big-brain-mcp` against its own clone.** Git keeps them in sync.
 
 - **Write side: automatic.** Set `git.autoCommit` (and `git.autoPush`) in `brain.config.json` and every note write, from any tool on any machine, is committed and pushed (best-effort). See [docs/vault-spec.md](docs/vault-spec.md#auto-commit).
 - **Read side: pull before you start.** Add a `SessionStart` hook so a session always opens on the latest:
@@ -377,7 +398,7 @@ It works on a phone too, with a tab for each pane. It listens on loopback only. 
 | `list_tasks` / `add_task` / `complete_task` / `update_task` | Checkbox tasks across the vault; `update_task` reschedules, reprioritizes, rewords, reopens, or cancels one in place |
 | `note_links` | Outgoing links + backlinks for a note |
 | `related_notes` | Related notes with reasons: links, co-citations, rare shared tags, title mentions, semantic similarity |
-| `note_history` / `diff_note` / `revert_note` | A note's commits (who, when, which assistant), what one changed, and putting a note back as it was after a commit, as a new commit |
+| `note_history` / `diff_note` / `revert_note` | A note's commits (who, when, which assistant), what one changed, and putting a note back as it was after a commit (committed when `git.autoCommit` is on) |
 | `list_tags` / `vault_health` | Tag census; broken links, frontmatter that doesn't parse, stale projects, Summaries behind their Log, bloated/duplicate notes, overdue tasks |
 
 Plus three MCP prompts: `orient`, `weekly-review`, `process-inbox`.
@@ -400,13 +421,15 @@ big-brain append <note> <text>  append [--heading H]    big-brain frontmatter <n
 big-brain archive <note>        archive (non-destructive delete)
 big-brain history <note>        its commits: who, when, which assistant
 big-brain diff <note> [--commit H | --since H]   what a commit changed, or everything since one
-big-brain revert <note> --to H  put it back as it was after commit H (a new commit)
+big-brain revert <note> --to H  put it back as it was after commit H
 big-brain edit <note> --old T --new T   replace one exact passage (--all for every match)
 big-brain agents status|install|save|render   agent setup from the vault (see Agent profiles)
 big-brain ui                    browse the vault: graph, folders, link matrix (read-only)
+big-brain context               what an agent should know in this folder (a session-start hook)
 big-brain unlogged              your commits here that the vault hasn't recorded (a Stop hook)
 big-brain import mem <export>   bring in a Mem export [--folder F] [--dry-run]
 big-brain install-skills        add Claude Code skills  big-brain mcp   run the MCP server
+big-brain mcp-http              run the remote MCP server (see Connect your AI tools)
 ```
 
 `search`, `related`, `tasks`, `projects`, `history`, and `doctor` take `--json` for scripting. `task done` and `task update` take a task id or its text: a task's whole text wins over longer tasks that contain it, and an ambiguous fragment lists the candidates. Put `--` before `append` text that starts with `-` (a list item), or it is read as an option. `frontmatter` reads each value as YAML, like `key: value` in the file: `'tags=[work, llm]'` is a list, `due=2026-11-01` stays a date string, and `key=null` (or `key=`) removes the key. Quote any assignment that contains spaces, or the shell splits it into separate arguments.
