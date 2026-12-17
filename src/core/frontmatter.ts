@@ -1,6 +1,7 @@
 import {
   CORE_SCHEMA,
   DEFAULT_SCALAR_STYLE_RULES,
+  defineMappingTag,
   defineScalarTag,
   dump,
   floatCoreTag,
@@ -26,6 +27,7 @@ const FLOAT_V4 =
 function parseIntV4(source: string): number {
   const sign = source[0] === "-" ? -1 : 1;
   const digits = /^[-+]/.test(source) ? source.slice(1) : source;
+  if (digits === "0") return 0; // js-yaml 4 read -0 as 0
   const radix = { b: 2, x: 16, o: 8 }[digits[1] ?? ""];
   return (
     sign * (digits[0] === "0" && radix ? parseInt(digits.slice(2), radix) : parseInt(digits, 10))
@@ -62,6 +64,45 @@ const floatTag = defineScalarTag("tag:yaml.org,2002:float", {
 });
 
 /**
+ * A mapping key as js-yaml 4 stored it: a sequence key joined with commas in
+ * full (js-yaml 5's legacy map cuts it off after 20 items or 256 characters,
+ * and a rewrite would then save the shortened key), a mapping key as
+ * "[object Object]", anything else as its string. Null when it can't be one.
+ */
+function v4Key(key: unknown): string | null {
+  const isObject = (v: unknown) => Object.prototype.toString.call(v) === "[object Object]";
+  if (Array.isArray(key)) {
+    if (key.some(Array.isArray)) return null;
+    return key.map((item) => (isObject(item) ? "[object Object]" : item)).join(",");
+  }
+  return isObject(key) ? "[object Object]" : String(key);
+}
+
+const mapTag = defineMappingTag("tag:yaml.org,2002:map", {
+  create: legacyMapTag.create,
+  identify: legacyMapTag.identify,
+  represent: legacyMapTag.represent,
+  keys: legacyMapTag.keys,
+  get: legacyMapTag.get,
+  addPair: (container, key, value) => {
+    const name = v4Key(key);
+    if (name === null) return "nested arrays are not supported inside keys";
+    // Defined, not assigned: assigning __proto__ would replace the prototype.
+    Object.defineProperty(container, name, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    return "";
+  },
+  has: (container, key) => {
+    const name = v4Key(key);
+    return name !== null && Object.hasOwn(container, name);
+  },
+});
+
+/**
  * YAML schema for frontmatter: the core schema with js-yaml 4's numbers,
  * `<<: *anchor` merges, and js-yaml 4's mappings (a complex key such as
  * `? [a, b]` becomes the string "a,b" instead of failing the whole block).
@@ -69,7 +110,7 @@ const floatTag = defineScalarTag("tag:yaml.org,2002:float", {
  * a Date would re-serialize as `2026-01-05T00:00:00.000Z` on the next write
  * and stringify as a locale date when read.
  */
-const SCHEMA = CORE_SCHEMA.withTags(intTag, floatTag, mergeTag, legacyMapTag);
+const SCHEMA = CORE_SCHEMA.withTags(intTag, floatTag, mergeTag, mapTag);
 
 /*
  * Strings a YAML 1.1 reader would take as a boolean (`no`) or a base-60

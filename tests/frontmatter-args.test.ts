@@ -140,6 +140,13 @@ describe("frontmatter on js-yaml 5 reads and writes as on js-yaml 4", () => {
     });
   });
 
+  it("keeps a long sequence key whole and reads -0 as 0", () => {
+    const items = Array.from({ length: 21 }, (_, i) => i + 1);
+    const y = note(`---\nlookup: {? [${items.join(", ")}]: value}\nzero: -0\n---\n`);
+    expect(y.frontmatter).toEqual({ lookup: { [items.join(",")]: "value" }, zero: 0 });
+    expect(Object.is(y.frontmatter.zero, -0)).toBe(false);
+  });
+
   it("keeps quotes js-yaml 4 wrote when another key changes", () => {
     const block = "answer: 'no'\nat: '12:30'\nnote: '-tbd'\nday: 2026-01-05\n";
     note(`---\n${block}---\n# Y\n`);

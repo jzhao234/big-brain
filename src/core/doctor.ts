@@ -238,10 +238,12 @@ function linkFindings(
   vault: Vault,
   note: Note,
   onResolved?: (target: Note) => void,
+  only?: (target: string) => boolean,
 ): DoctorFinding[] {
   const findings: DoctorFinding[] = [];
   const ambiguous = new Set<string>();
   for (const link of note.links) {
+    if (only && !only(link.target)) continue;
     const target = vault.resolveLink(link);
     if (target) {
       onResolved?.(target);
@@ -303,19 +305,24 @@ function headingFindings(note: Note): DoctorFinding[] {
   return repeatedHeadings(note).map((repeat) => headingFinding(note, repeat));
 }
 
-/** Headings repeated among their siblings, with how many times. */
-function repeatedHeadings(note: Note): Array<{ text: string; count: number }> {
-  const counts = new Map<string, { text: string; count: number }>();
+/** Headings repeated among their siblings, with how many times and their parent heading's text. */
+function repeatedHeadings(note: Note): Array<{ text: string; count: number; parent: string }> {
+  const counts = new Map<string, { text: string; count: number; parent: string }>();
   // Parents are identified by line, not text: two "## Log" sections are
   // different parents even though they share a name.
-  const parents: Array<{ depth: number; line: number }> = [];
+  const parents: Array<{ depth: number; line: number; text: string }> = [];
   for (const h of note.headings) {
     while (parents.length > 0 && parents[parents.length - 1]!.depth >= h.depth) parents.pop();
-    const key = `${parents[parents.length - 1]?.line ?? -1}\0${nameKey(h.text)}`;
-    const entry = counts.get(key) ?? { text: h.text, count: 0 };
+    const parent = parents[parents.length - 1];
+    const key = `${parent?.line ?? -1}\0${nameKey(h.text)}`;
+    const entry = counts.get(key) ?? {
+      text: h.text,
+      count: 0,
+      parent: nameKey(parent?.text ?? ""),
+    };
     entry.count++;
     counts.set(key, entry);
-    parents.push({ depth: h.depth, line: h.line });
+    parents.push({ depth: h.depth, line: h.line, text: h.text });
   }
   return [...counts.values()].filter((c) => c.count > 1);
 }
@@ -392,25 +399,18 @@ export function noteFindings(vault: Vault, note: Note): DoctorFinding[] {
 
 /**
  * Links that pointed at a note by a name it no longer has (a changed title or
- * a removed alias) and now resolve to nothing: in other notes, and in the note
- * itself, whose own copy of such a link its earlier state can't show as new.
+ * a removed alias) and now resolve to nothing, or only to a tie between
+ * filenames: in other notes, and in the note itself, whose own copy of such a
+ * link its earlier state can't show as new.
  */
 function linksLeftBroken(vault: Vault, before: Note, after: Note): DoctorFinding[] {
   const kept = noteNames(after);
   const lost = new Set([...noteNames(before)].filter((name) => !kept.has(name)));
   if (lost.size === 0) return [];
-  const findings: DoctorFinding[] = [];
-  for (const other of vault.notes(false)) {
-    const reported = new Set<string>();
-    for (const link of other.links) {
-      const name = refNameKey(link.target);
-      if (!lost.has(name) || reported.has(link.target) || isAttachmentTarget(link.target)) continue;
-      if (vault.resolveLink(link)) continue;
-      reported.add(link.target);
-      findings.push(brokenLink(other, link.target));
-    }
-  }
-  return findings;
+  // Such a link resolved to this note by that name, so it was neither broken
+  // nor ambiguous before; now it may be either.
+  const byLostName = (target: string) => lost.has(refNameKey(target));
+  return vault.notes(false).flatMap((n) => linkFindings(vault, n, undefined, byLostName));
 }
 
 /**
@@ -432,20 +432,21 @@ export function writeWarnings(writes: NoteWrite[]): DoctorFinding[] {
   const reported = new Set<string>();
   for (const { vault, before, after } of byPath.values()) {
     const had = new Set((before ? noteFindings(vault, before) : []).map(key));
-    // A repeated heading is new only if it's repeated more often than before,
-    // compared by its text: a write that adds lines shifts every heading, and
-    // one that removes a repeat isn't making things worse.
+    // A repeated heading is new only if it's repeated more often than before
+    // under a parent of the same name: compared by text, not line, since a
+    // write that adds lines shifts every heading, and one that removes a
+    // repeat isn't making things worse.
+    const where = (r: { text: string; parent: string }) => `${r.parent}\0${nameKey(r.text)}`;
     const headingCounts = new Map<string, number>();
     for (const r of before ? repeatedHeadings(before) : []) {
-      const text = nameKey(r.text);
-      headingCounts.set(text, Math.max(headingCounts.get(text) ?? 0, r.count));
+      headingCounts.set(where(r), Math.max(headingCounts.get(where(r)) ?? 0, r.count));
     }
     const found = [
       ...noteFindings(vault, after).filter(
         (f) => f.rule !== "duplicate-heading" && !had.has(key(f)),
       ),
       ...(after.archived ? [] : repeatedHeadings(after))
-        .filter((r) => r.count > (headingCounts.get(nameKey(r.text)) ?? 1))
+        .filter((r) => r.count > (headingCounts.get(where(r)) ?? 1))
         .map((r) => headingFinding(after, r)),
       ...(before ? linksLeftBroken(vault, before, after) : []),
     ];

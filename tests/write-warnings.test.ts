@@ -294,6 +294,31 @@ describe("write warning edge cases", () => {
     expect(more.blocks[1]).toContain('Heading "Log" appears 3 times');
   });
 
+  it("flags a new repeat under one parent even when another parent repeats more", async () => {
+    write("notes/A.md", "# A\n\n## Old\n\n### Log\n\n### Log\n\n### Log\n\n## New\n\n### Log\n");
+    const client = await connect();
+    const { blocks } = await call(client, "append_note", {
+      ref: "A",
+      heading: "New",
+      text: "### Log\n\n- more",
+    });
+    expect(blocks[1]).toContain('Heading "Log" appears 2 times');
+  });
+
+  it("flags a link a removed alias leaves tied between two filenames", async () => {
+    write("notes/A.md", "---\naliases: [Target]\n---\n# A\n\nSee [[Target]].\n");
+    write("a/Target.md", "---\ntitle: One\n---\n# One\n");
+    write("b/Target.md", "---\ntitle: Two\n---\n# Two\n");
+    const client = await connect();
+    const { blocks } = await call(client, "update_frontmatter", {
+      ref: "notes/A.md",
+      updates: { aliases: null },
+    });
+    expect(blocks[1]).toContain(
+      "ambiguous-link in notes/A.md: [[Target]] matches the filename of 2",
+    );
+  });
+
   it("reports what an import's notes broke", async () => {
     const { writes } = await recordNoteWrites(() =>
       vault.addFiles(
