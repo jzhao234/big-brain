@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import yaml from "js-yaml";
+import { dump, load } from "js-yaml";
 import {
   AGENTS,
   type AgentDef,
@@ -376,7 +376,7 @@ function openaiYaml(value: Record<string, unknown>, dir: string): string {
     return lines;
   };
   const text = `${emitMap(value, "").join("\n")}\n`;
-  if (!deepEqual(yaml.load(text), value)) fail(dir, "codex.openai: could not write it faithfully");
+  if (!deepEqual(load(text), value)) fail(dir, "codex.openai: could not write it faithfully");
   return text;
 }
 
@@ -408,7 +408,7 @@ export function renderSkill(
 ): SkillFiles {
   const known = opts.known ?? AGENTS;
   const { frontmatter, openai } = agentMetadata(source, agent);
-  const yamlText = yaml.dump(frontmatter, { lineWidth: 80, noRefs: true, quotingType: '"' });
+  const yamlText = dump(frontmatter, { lineWidth: 80, noRefs: true, quoteStyle: "double" });
   const body = selectLines(fill(source.body, agent), agent, known, `${source.name}/${SKILL}`);
   const text = (t: string) => ({ bytes: Buffer.from(t, "utf8"), exec: false });
   const files: SkillFiles = new Map();

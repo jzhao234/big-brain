@@ -1,22 +1,16 @@
-import yaml from "js-yaml";
+import { CORE_SCHEMA, dump, load, mergeTag } from "js-yaml";
 
 /**
- * YAML schema for frontmatter. js-yaml's default schema turns `2026-01-05`
- * into a Date, which then re-serializes as `2026-01-05T00:00:00.000Z` on the
- * next write and stringifies as a locale date when read. This is the default
- * schema minus timestamps (and the rarely used binary/omap/pairs/set tags), so
- * dates stay the strings the user wrote while `<<: *anchor` merges still work.
+ * YAML schema for frontmatter: the YAML 1.2 core schema plus `<<: *anchor`
+ * merges. It has no timestamp type, so `2026-01-05` stays the string the user
+ * wrote; a Date would re-serialize as `2026-01-05T00:00:00.000Z` on the next
+ * write and stringify as a locale date when read.
  */
-// Same definition as js-yaml's built-in merge type, which @types/js-yaml doesn't expose.
-const MERGE = new yaml.Type("tag:yaml.org,2002:merge", {
-  kind: "scalar",
-  resolve: (data: unknown) => data === "<<" || data === null,
-});
-const SCHEMA = yaml.CORE_SCHEMA.extend({ implicit: [MERGE] });
+const SCHEMA = CORE_SCHEMA.withTags(mergeTag);
 
 const yamlEngine = {
   parse: (input: string): object => {
-    const data = yaml.load(input, { schema: SCHEMA });
+    const data = load(input, { schema: SCHEMA });
     if (data === null || data === undefined) return {};
     // A scalar or list has no keys to keep: reading it as {} would let the
     // next frontmatter write silently replace whatever the user wrote there.
@@ -25,7 +19,7 @@ const yamlEngine = {
     }
     return data;
   },
-  stringify: (data: object): string => yaml.dump(data, { schema: SCHEMA }),
+  stringify: (data: object): string => dump(data, { schema: SCHEMA }),
 };
 
 export interface ParsedFrontmatter {
@@ -120,7 +114,7 @@ export function parseFrontmatterValue(text: string): unknown {
   if (NULL_TEXT.has(t)) return null;
   let value: unknown;
   try {
-    value = yaml.load(t, { schema: SCHEMA });
+    value = load(t, { schema: SCHEMA });
   } catch {
     return t;
   }
