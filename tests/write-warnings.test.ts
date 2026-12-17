@@ -1,0 +1,243 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { noteFindings, runDoctor, writeWarnings } from "../src/core/doctor.js";
+import { recordNoteWrites } from "../src/core/note-writes.js";
+import { initVault } from "../src/core/scaffold.js";
+import { Vault } from "../src/core/vault.js";
+import { buildServer } from "../src/mcp/server.js";
+
+let dir: string;
+let vault: Vault;
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-write-warnings-"));
+  initVault(dir, { name: "Write warnings" });
+  vault = new Vault(dir);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.resetModules();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function write(rel: string, text: string) {
+  fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+  fs.writeFileSync(path.join(dir, rel), text);
+}
+
+async function connect() {
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await buildServer(vault).connect(serverSide);
+  const client = new Client({ name: "test", version: "1.0.0" });
+  await client.connect(clientSide);
+  return client;
+}
+
+/** A tool result's text blocks: the write's own result first, then any warnings. */
+async function call(client: Client, name: string, args: Record<string, unknown>) {
+  const result = await client.callTool({ name, arguments: args });
+  const blocks = (result.content as Array<{ type: string; text: string }>).map((c) => c.text);
+  return { blocks, isError: result.isError === true };
+}
+
+describe("MCP write warnings", () => {
+  it("tells the agent about a link it just wrote that resolves to nothing", async () => {
+    write("projects/Factory.md", "# Factory\n\n## Log\n");
+    const client = await connect();
+    const { blocks } = await call(client, "append_note", {
+      ref: "Factory",
+      heading: "Log",
+      text: "- 2026-12-15: a [[repos]] env entry can give runs a database",
+    });
+    expect(blocks[0]).toBe("Appended to projects/Factory.md under 'Log'");
+    expect(blocks).toHaveLength(2);
+    expect(blocks[1]).toContain("broken-link in projects/Factory.md: [[repos]] does not resolve");
+    expect(blocks[1]).toContain("`backticks`");
+  });
+
+  it("says nothing about problems the note already had", async () => {
+    write("projects/Factory.md", "# Factory\n\nSee [[Nowhere]].\n\n## Log\n");
+    const client = await connect();
+    const { blocks } = await call(client, "append_note", {
+      ref: "Factory",
+      heading: "Log",
+      text: "- 2026-12-15: linked [[How this vault works]] and [[Nowhere]] again",
+    });
+    expect(blocks).toEqual(["Appended to projects/Factory.md under 'Log'"]);
+  });
+
+  it("says nothing when a fresh vault logs to a new daily note", async () => {
+    const client = await connect();
+    const { blocks } = await call(client, "daily_log", { text: "started the day" });
+    expect(blocks).toHaveLength(1);
+  });
+
+  it("flags a created note whose title another note already has", async () => {
+    write("projects/Fleet.md", "# Fleet\n");
+    const client = await connect();
+    const { blocks } = await call(client, "create_note", { title: "Fleet", type: "reference" });
+    expect(blocks[0]).toBe("Created reference/Fleet.md");
+    expect(blocks[1]).toContain("duplicate-name");
+    expect(blocks[1]).toContain("projects/Fleet.md");
+  });
+
+  it("flags a second heading that appends would never reach", async () => {
+    write("projects/Factory.md", "# Factory\n\n## Log\n\n- 2026-12-01: start\n");
+    const client = await connect();
+    const { blocks } = await call(client, "append_note", {
+      ref: "Factory",
+      text: "## Log\n\n- 2026-12-15: more",
+    });
+    expect(blocks[1]).toContain(
+      'duplicate-heading in projects/Factory.md: Heading "Log" appears 2',
+    );
+  });
+
+  it("flags a repository another note already owns", async () => {
+    write("projects/A.md", "---\nrepos: [me/app]\n---\n# A\n");
+    write("projects/B.md", "# B\n");
+    const client = await connect();
+    const { blocks } = await call(client, "update_frontmatter", {
+      ref: "B",
+      updates: { repos: ["me/app"] },
+    });
+    expect(blocks[1]).toContain("shared-repo in projects/B.md: me/app is listed under repos: by 2");
+  });
+
+  it("flags links elsewhere that a removed alias leaves pointing at nothing", async () => {
+    write("projects/Fleet.md", "---\naliases: [Agents]\n---\n# Fleet\n");
+    write("notes/Plan.md", "# Plan\n\nRuns on [[Agents]] and [[Fleet]].\n");
+    const client = await connect();
+    const { blocks } = await call(client, "update_frontmatter", {
+      ref: "Fleet",
+      updates: { aliases: null },
+    });
+    expect(blocks).toHaveLength(2);
+    expect(blocks[1]).toContain("broken-link in notes/Plan.md: [[Agents]] does not resolve");
+    expect(blocks[1]).not.toContain("[[Fleet]]");
+  });
+
+  it("leaves failed writes and reads alone", async () => {
+    write("projects/Factory.md", "# Factory\n\nSee [[Nowhere]].\n");
+    const client = await connect();
+    const failed = await call(client, "edit_note", {
+      ref: "Factory",
+      old_text: "not in the note",
+      new_text: "[[Also nowhere]]",
+    });
+    expect(failed.isError).toBe(true);
+    expect(failed.blocks).toHaveLength(1);
+    const read = await call(client, "read_note", { ref: "Factory" });
+    expect(read.blocks).toHaveLength(1);
+  });
+
+  it("lists at most ten problems", async () => {
+    write("projects/Factory.md", "# Factory\n");
+    const client = await connect();
+    const links = Array.from({ length: 12 }, (_, i) => `[[Missing ${i}]]`).join(" ");
+    const { blocks } = await call(client, "append_note", { ref: "Factory", text: links });
+    expect(blocks[1]).toContain("12 problems");
+    expect(blocks[1]).toContain("…and 2 more");
+    expect(blocks[1]!.split("\n").filter((l) => l.startsWith("- broken-link"))).toHaveLength(10);
+  });
+});
+
+describe("recording writes", () => {
+  it("keeps concurrent calls' writes apart", async () => {
+    write("notes/A.md", "# A\n");
+    write("notes/B.md", "# B\n");
+    const tick = () => new Promise((r) => setTimeout(r, 5));
+    const [a, b] = await Promise.all([
+      recordNoteWrites(async () => {
+        await tick();
+        vault.appendToNote("A", "[[Gone A]]");
+        await tick();
+      }),
+      recordNoteWrites(async () => {
+        vault.appendToNote("B", "[[Gone B]]");
+        await tick();
+      }),
+    ]);
+    expect(a.writes.map((w) => w.after.path)).toEqual(["notes/A.md"]);
+    expect(b.writes.map((w) => w.after.path)).toEqual(["notes/B.md"]);
+    expect(writeWarnings(a.writes).map((f) => f.message)).toEqual([
+      "[[Gone A]] does not resolve to any note",
+    ]);
+  });
+
+  it("compares a note written twice in one call from its first state to its last", async () => {
+    write("notes/A.md", "# A\n\n[[Gone]]\n");
+    const { writes } = await recordNoteWrites(() => {
+      vault.replaceBody("A", "# A\n");
+      vault.appendToNote("A", "[[Gone]]");
+    });
+    expect(writes).toHaveLength(2);
+    expect(writeWarnings(writes)).toEqual([]);
+  });
+});
+
+describe("noteFindings", () => {
+  it("matches a full doctor run for the note", () => {
+    write("projects/Fleet.md", "---\nrepos: [me/app]\naliases: [Ships]\n---\n# Fleet\n");
+    write(
+      "notes/Mixed.md",
+      "---\nrepos: [me/app]\naliases: [Ships]\n---\n# Mixed\n\n[[Nowhere]] [[fleet]]\n\n## Log\n\n## Log\n",
+    );
+    write("notes/Bad.md", "---\ntype: [unclosed\n---\n# Bad\n");
+    vault.refresh();
+    const perNote = ["broken-link", "ambiguous-link", "bad-frontmatter", "duplicate-heading"];
+    for (const rel of ["notes/Mixed.md", "notes/Bad.md"]) {
+      const note = vault.get(rel)!;
+      const full = runDoctor(vault).filter((f) => f.path === rel && perNote.includes(f.rule));
+      const own = noteFindings(vault, note).filter((f) => perNote.includes(f.rule));
+      expect(own).toEqual(full);
+    }
+    const mixed = noteFindings(vault, vault.get("notes/Mixed.md")!).map((f) => f.rule);
+    expect(mixed).toEqual(expect.arrayContaining(["duplicate-name", "shared-repo"]));
+    const doctorRules = runDoctor(vault).map((f) => f.rule);
+    expect(doctorRules).toEqual(expect.arrayContaining(["duplicate-name", "shared-repo"]));
+  });
+
+  it("finds nothing in an archived note, as doctor does", () => {
+    write("archive/notes/Old.md", "# Old\n\n[[Nowhere]]\n");
+    vault.refresh();
+    expect(noteFindings(vault, vault.get("archive/notes/Old.md")!)).toEqual([]);
+  });
+});
+
+describe("CLI write warnings", () => {
+  async function cli(args: string[]) {
+    vi.resetModules();
+    const { Command } = await import("commander");
+    const parse = vi.spyOn(Command.prototype, "parseAsync").mockImplementation(async function (
+      this: InstanceType<typeof Command>,
+    ) {
+      return this;
+    });
+    await import("../src/cli/index.js");
+    const program = parse.mock.instances[0] as unknown as InstanceType<typeof Command>;
+    parse.mockRestore();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    await program.parseAsync(["node", "big-brain", "--vault", dir, ...args]);
+    return { out: log.mock.calls.flat().join("\n"), err: err.mock.calls.flat().join("\n") };
+  }
+
+  it("prints what an append broke to stderr", async () => {
+    write("projects/Factory.md", "# Factory\n\n## Log\n");
+    const { out, err } = await cli(["append", "Factory", "-H", "Log", "--", "- a [[repos]] entry"]);
+    expect(out).toContain("Appended to projects/Factory.md under 'Log'");
+    expect(err).toContain("broken-link in projects/Factory.md: [[repos]] does not resolve");
+  });
+
+  it("prints nothing extra for a clean write", async () => {
+    write("projects/Factory.md", "# Factory\n");
+    const { err } = await cli(["append", "Factory", "see [[How this vault works]]"]);
+    expect(err).toBe("");
+  });
+});

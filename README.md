@@ -42,7 +42,7 @@ big-brain install-skills
 
 ## What you get
 
-- **Plain markdown files.** No database and no lock-in. Open the vault in Obsidian, grep it, or put it in git.
+- **Plain markdown files in a local folder.** No database, no account and no lock-in. Open the vault in Obsidian, grep it, or put it in git. Git and GitHub are optional: the vault works as an ordinary folder, note history needs only a local `git init` with no remote, and a remote is only for syncing machines.
 - **An MCP server with 27 tools:** search, capture, daily logs, projects, tasks, the link graph, related notes, note history, and a vault health check.
 - **A CLI for humans:** `big-brain status`, `big-brain capture`, `big-brain tasks`, and more.
 - **A read-only web UI.** `big-brain ui` shows the vault as a graph, a folder tree and a link matrix, with each note's history. See [See it: the web UI](#see-it-the-web-ui).
@@ -52,6 +52,7 @@ big-brain install-skills
 - **Local semantic search, on by default.** Install its add-on (`@huggingface/transformers`) and a small on-device model adds meaning-based matches, fused with full-text search by Reciprocal Rank Fusion; without the add-on, search is full-text and nothing fails. Paraphrases match, exact terms still count, and nothing leaves your machine. It also powers `related_notes`. See [docs/vault-spec.md](docs/vault-spec.md#search--embeddings-hybrid-retrieval).
 - **Optional git auto-commit and push.** Turn on `git.autoCommit` and every note write from any tool commits only the files it touched; add `git.autoPush` to push in the background so your other machines stay in sync. A git failure never blocks a save: if the commit fails the note is still saved, and if the push fails the commit stays local until the next push. Each commit names the assistant that made it as git's committer (you stay the author), and `note_history`, `diff_note` and `revert_note` let any assistant see who changed a note, what changed, and put it back.
 - **Limits for web clients.** Serve a connection read-only, limit it to named folders (`/mcp/personal` sees only what its scope includes), or lock a single note with `locked: true`. See [docs/mcp-setup.md](docs/mcp-setup.md#read-only-and-scoped-connections).
+- **Writes that say what they broke.** When a write leaves a problem `big-brain doctor` would flag, such as a `[[link]]` to no note, a second `## Log` heading, a title another note already has, or links elsewhere left broken by a removed alias, the tool's result says so, so the agent fixes it in the same session instead of a later check failing on it. The CLI prints the same to stderr. Problems a note already had aren't repeated.
 - **Edits that don't damage notes.** Writes are atomic and locked per note, keep each note's line endings, never append inside a code block or frontmatter, refuse to rewrite frontmatter they can't parse, and refuse to write anywhere that resolves outside the vault (such as through a symlink). [docs/vault-spec.md](docs/vault-spec.md#known-limits) lists the edge cases these don't cover.
 
 big-brain is pre-1.0: it's used daily, but minor versions may still change behavior; see the [changelog](CHANGELOG.md).

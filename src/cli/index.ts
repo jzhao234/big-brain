@@ -25,7 +25,7 @@ import {
 } from "../core/config.js";
 import { hookOutput, sessionContext } from "../core/context.js";
 import { getDailyNote, logToDaily } from "../core/daily.js";
-import { runDoctor } from "../core/doctor.js";
+import { formatWriteWarnings, runDoctor, writeWarnings } from "../core/doctor.js";
 import {
   ADDON_MISSING,
   buildNotice,
@@ -43,6 +43,7 @@ import {
 } from "../core/git-hooks.js";
 import { DEFAULT_HISTORY, noteDiff, noteHistory, versionLine } from "../core/history.js";
 import { importMem, MEM_DEFAULT_FOLDER } from "../core/import-mem.js";
+import { recordNoteWrites } from "../core/note-writes.js";
 import { renderOverview, vaultOverview } from "../core/overview.js";
 import { createProject, listProjects, setProjectStatus } from "../core/projects.js";
 import { relatedNotes } from "../core/related.js";
@@ -79,6 +80,18 @@ program
     "--vault <dir>",
     "vault directory (default: $BIG_BRAIN_VAULT or nearest brain.config.json)",
   );
+
+/**
+ * Wrap a command that writes notes: after it runs, print to stderr what its
+ * writes broke (a link to no note, a second "## Log"), as the MCP tools report.
+ */
+function writing<A extends unknown[]>(action: (...args: A) => void | Promise<void>) {
+  return async (...args: A): Promise<void> => {
+    const { writes } = await recordNoteWrites(() => action(...args));
+    const warnings = formatWriteWarnings(writeWarnings(writes));
+    if (warnings !== undefined) console.error(pc.yellow(warnings));
+  };
+}
 
 function openVault(): Vault {
   const opts = program.opts<{ vault?: string }>();
@@ -328,48 +341,52 @@ program
   .option("--tags <tags>", "comma-separated tags")
   .option("-b, --body <body>", "initial markdown body")
   .action(
-    (
-      titleWords: string[],
-      opts: { type: string; folder?: string; tags?: string; body?: string },
-    ) => {
-      try {
-        const vault = openVault();
-        const note = vault.createNote({
-          title: titleWords.join(" "),
-          type: opts.type,
-          folder: opts.folder,
-          tags: opts.tags
-            ?.split(",")
-            .map((t) => t.trim())
-            .filter(Boolean),
-          body: opts.body,
-        });
-        console.log(pc.green(`Created ${note.path}`));
-      } catch (err) {
-        fail(err);
-      }
-    },
+    writing(
+      (
+        titleWords: string[],
+        opts: { type: string; folder?: string; tags?: string; body?: string },
+      ) => {
+        try {
+          const vault = openVault();
+          const note = vault.createNote({
+            title: titleWords.join(" "),
+            type: opts.type,
+            folder: opts.folder,
+            tags: opts.tags
+              ?.split(",")
+              .map((t) => t.trim())
+              .filter(Boolean),
+            body: opts.body,
+          });
+          console.log(pc.green(`Created ${note.path}`));
+        } catch (err) {
+          fail(err);
+        }
+      },
+    ),
   );
 
 program
   .command("capture <text...>")
   .description("quick-capture into the inbox")
-  .action((words: string[]) => {
-    try {
-      const vault = openVault();
-      const body = words.join(" ");
-      const note = vault.createNote({
-        title: `${todayISO()} ${body.slice(0, 60)}`,
-        type: "inbox",
-        folder: vault.config.folders.inbox,
-        body,
-        unique: true,
-      });
-      console.log(pc.green(`Captured to ${note.path}`));
-    } catch (err) {
-      fail(err);
-    }
-  });
+  .action(
+    writing((words: string[]) => {
+      try {
+        const vault = openVault();
+        const body = words.join(" ");
+        const note = vault.createNote({
+          title: `${todayISO()} ${body.slice(0, 60)}`,
+          type: "inbox",
+          folder: vault.config.folders.inbox,
+          body,
+          unique: true,
+        });
+        console.log(pc.green(`Captured to ${note.path}`));
+      } catch (err) {
+        fail(err);
+      }
+    }),
+  );
 
 program
   .command("append <ref> <text...>")
@@ -377,17 +394,19 @@ program
     'append markdown to a note (quote a multi-word note name; put -- before text that starts with "-")',
   )
   .option("-H, --heading <heading>", "section to append under, e.g. Log (created if missing)")
-  .action((ref: string, words: string[], opts: { heading?: string }) => {
-    try {
-      const vault = openVault();
-      const note = vault.appendToNote(ref, words.join(" "), opts.heading);
-      console.log(
-        pc.green(`Appended to ${note.path}${opts.heading ? ` under '${opts.heading}'` : ""}`),
-      );
-    } catch (err) {
-      fail(err);
-    }
-  });
+  .action(
+    writing((ref: string, words: string[], opts: { heading?: string }) => {
+      try {
+        const vault = openVault();
+        const note = vault.appendToNote(ref, words.join(" "), opts.heading);
+        console.log(
+          pc.green(`Appended to ${note.path}${opts.heading ? ` under '${opts.heading}'` : ""}`),
+        );
+      } catch (err) {
+        fail(err);
+      }
+    }),
+  );
 
 program
   .command("edit <ref>")
@@ -395,39 +414,43 @@ program
   .requiredOption("--old <text>", "the exact passage to replace")
   .requiredOption("--new <text>", "the text to put in its place ('' deletes it)")
   .option("--all", "replace every occurrence")
-  .action((ref: string, opts: { old: string; new: string; all?: boolean }) => {
-    try {
-      const vault = openVault();
-      const { note, replacements } = vault.editNote(ref, opts.old, opts.new, opts.all);
-      console.log(
-        pc.green(
-          `Edited ${note.path} (${replacements} replacement${replacements === 1 ? "" : "s"})`,
-        ),
-      );
-    } catch (err) {
-      fail(err);
-    }
-  });
+  .action(
+    writing((ref: string, opts: { old: string; new: string; all?: boolean }) => {
+      try {
+        const vault = openVault();
+        const { note, replacements } = vault.editNote(ref, opts.old, opts.new, opts.all);
+        console.log(
+          pc.green(
+            `Edited ${note.path} (${replacements} replacement${replacements === 1 ? "" : "s"})`,
+          ),
+        );
+      } catch (err) {
+        fail(err);
+      }
+    }),
+  );
 
 program
   .command("frontmatter <ref> <assignments...>")
   .description("set frontmatter keys: key=value (read as YAML); key=null removes the key")
-  .action((ref: string, assignments: string[]) => {
-    try {
-      const updates = parseFrontmatterAssignments(assignments);
-      const vault = openVault();
-      const note = vault.updateFrontmatter(ref, updates);
-      const set = Object.keys(updates).filter((k) => updates[k] !== null);
-      const removed = Object.keys(updates).filter((k) => updates[k] === null);
-      const parts = [
-        set.length ? `set ${set.join(", ")}` : "",
-        removed.length ? `removed ${removed.join(", ")}` : "",
-      ].filter(Boolean);
-      console.log(pc.green(`Updated frontmatter of ${note.path} (${parts.join("; ")})`));
-    } catch (err) {
-      fail(err);
-    }
-  });
+  .action(
+    writing((ref: string, assignments: string[]) => {
+      try {
+        const updates = parseFrontmatterAssignments(assignments);
+        const vault = openVault();
+        const note = vault.updateFrontmatter(ref, updates);
+        const set = Object.keys(updates).filter((k) => updates[k] !== null);
+        const removed = Object.keys(updates).filter((k) => updates[k] === null);
+        const parts = [
+          set.length ? `set ${set.join(", ")}` : "",
+          removed.length ? `removed ${removed.join(", ")}` : "",
+        ].filter(Boolean);
+        console.log(pc.green(`Updated frontmatter of ${note.path} (${parts.join("; ")})`));
+      } catch (err) {
+        fail(err);
+      }
+    }),
+  );
 
 program
   .command("archive <ref...>")
@@ -450,20 +473,22 @@ program
   .description("open info for today's daily note (creates it if missing)")
   .option("-d, --date <date>", "YYYY-MM-DD (default today)")
   .option("-l, --log <text>", "append a timestamped Log entry instead")
-  .action((opts: { date?: string; log?: string }) => {
-    try {
-      const vault = openVault();
-      if (opts.log) {
-        const note = logToDaily(vault, opts.log, opts.date);
-        return console.log(pc.green(`Logged to ${note.path}`));
+  .action(
+    writing((opts: { date?: string; log?: string }) => {
+      try {
+        const vault = openVault();
+        if (opts.log) {
+          const note = logToDaily(vault, opts.log, opts.date);
+          return console.log(pc.green(`Logged to ${note.path}`));
+        }
+        const note = getDailyNote(vault, opts.date);
+        console.log(pc.dim(`# ${note.path}`));
+        console.log(note.raw.trimEnd());
+      } catch (err) {
+        fail(err);
       }
-      const note = getDailyNote(vault, opts.date);
-      console.log(pc.dim(`# ${note.path}`));
-      console.log(note.raw.trimEnd());
-    } catch (err) {
-      fail(err);
-    }
-  });
+    }),
+  );
 
 program
   .command("tasks")
@@ -508,36 +533,40 @@ task
   .option("-n, --note <ref>", "project/note to attach to")
   .option("-d, --due <date>", "YYYY-MM-DD")
   .option("-p, --priority <p>", "high|low")
-  .action((words: string[], opts: { note?: string; due?: string; priority?: string }) => {
-    try {
-      if (opts.priority !== undefined && opts.priority !== "high" && opts.priority !== "low") {
-        throw new Error(`Invalid task priority: ${opts.priority} (want high or low)`);
+  .action(
+    writing((words: string[], opts: { note?: string; due?: string; priority?: string }) => {
+      try {
+        if (opts.priority !== undefined && opts.priority !== "high" && opts.priority !== "low") {
+          throw new Error(`Invalid task priority: ${opts.priority} (want high or low)`);
+        }
+        const vault = openVault();
+        const t = addTask(vault, {
+          text: words.join(" "),
+          note: opts.note,
+          due: opts.due,
+          priority: opts.priority === "high" || opts.priority === "low" ? opts.priority : undefined,
+        });
+        console.log(pc.green(`Added ${t.id} to ${t.file}`));
+      } catch (err) {
+        fail(err);
       }
-      const vault = openVault();
-      const t = addTask(vault, {
-        text: words.join(" "),
-        note: opts.note,
-        due: opts.due,
-        priority: opts.priority === "high" || opts.priority === "low" ? opts.priority : undefined,
-      });
-      console.log(pc.green(`Added ${t.id} to ${t.file}`));
-    } catch (err) {
-      fail(err);
-    }
-  });
+    }),
+  );
 
 task
   .command("done <task...>")
   .description("complete a task by id or unique text fragment")
-  .action((words: string[]) => {
-    try {
-      const vault = openVault();
-      const result = completeTask(vault, words.join(" "));
-      console.log(pc.green(`Done: ${result.task.text} (${result.file})`));
-    } catch (err) {
-      fail(err);
-    }
-  });
+  .action(
+    writing((words: string[]) => {
+      try {
+        const vault = openVault();
+        const result = completeTask(vault, words.join(" "));
+        console.log(pc.green(`Done: ${result.task.text} (${result.file})`));
+      } catch (err) {
+        fail(err);
+      }
+    }),
+  );
 
 task
   .command("update <task...>")
@@ -547,43 +576,45 @@ task
   .option("--priority <priority>", "high|low|normal")
   .option("--status <status>", "open|done|cancelled")
   .action(
-    (
-      words: string[],
-      opts: { text?: string; due?: string; priority?: string; status?: string },
-    ) => {
-      try {
-        if (opts.priority !== undefined && !["high", "low", "normal"].includes(opts.priority)) {
-          throw new Error(`Invalid task priority: ${opts.priority} (want high, low, or normal)`);
-        }
-        if (opts.status !== undefined && !["open", "done", "cancelled"].includes(opts.status)) {
-          throw new Error(`Invalid task status: ${opts.status} (want open, done, or cancelled)`);
-        }
-        const vault = openVault();
-        const priority =
-          opts.priority === "high" || opts.priority === "low"
-            ? opts.priority
-            : opts.priority === "normal"
-              ? null
-              : undefined;
-        const result = updateTask(vault, words.join(" "), {
-          text: opts.text,
-          due:
-            opts.due === undefined
-              ? undefined
-              : opts.due.toLowerCase() === "none"
+    writing(
+      (
+        words: string[],
+        opts: { text?: string; due?: string; priority?: string; status?: string },
+      ) => {
+        try {
+          if (opts.priority !== undefined && !["high", "low", "normal"].includes(opts.priority)) {
+            throw new Error(`Invalid task priority: ${opts.priority} (want high, low, or normal)`);
+          }
+          if (opts.status !== undefined && !["open", "done", "cancelled"].includes(opts.status)) {
+            throw new Error(`Invalid task status: ${opts.status} (want open, done, or cancelled)`);
+          }
+          const vault = openVault();
+          const priority =
+            opts.priority === "high" || opts.priority === "low"
+              ? opts.priority
+              : opts.priority === "normal"
                 ? null
-                : opts.due,
-          priority,
-          status: opts.status as TaskStatus | undefined,
-        });
-        const renamed = result.task.id === result.previousId ? "" : ` (new id ${result.task.id})`;
-        console.log(
-          pc.green(`Updated task${renamed} in ${result.file}: ${result.task.raw.trim()}`),
-        );
-      } catch (err) {
-        fail(err);
-      }
-    },
+                : undefined;
+          const result = updateTask(vault, words.join(" "), {
+            text: opts.text,
+            due:
+              opts.due === undefined
+                ? undefined
+                : opts.due.toLowerCase() === "none"
+                  ? null
+                  : opts.due,
+            priority,
+            status: opts.status as TaskStatus | undefined,
+          });
+          const renamed = result.task.id === result.previousId ? "" : ` (new id ${result.task.id})`;
+          console.log(
+            pc.green(`Updated task${renamed} in ${result.file}: ${result.task.raw.trim()}`),
+          );
+        } catch (err) {
+          fail(err);
+        }
+      },
+    ),
   );
 
 program
@@ -624,29 +655,33 @@ project
   .option("-f, --folder <folder>", "vault-relative folder (default: folders.projects)")
   .option("-d, --due <date>", "YYYY-MM-DD")
   .action(
-    (words: string[], opts: { goal?: string; area?: string; folder?: string; due?: string }) => {
-      try {
-        const vault = openVault();
-        const note = createProject(vault, { title: words.join(" "), ...opts });
-        console.log(pc.green(`Created project ${note.path}`));
-      } catch (err) {
-        fail(err);
-      }
-    },
+    writing(
+      (words: string[], opts: { goal?: string; area?: string; folder?: string; due?: string }) => {
+        try {
+          const vault = openVault();
+          const note = createProject(vault, { title: words.join(" "), ...opts });
+          console.log(pc.green(`Created project ${note.path}`));
+        } catch (err) {
+          fail(err);
+        }
+      },
+    ),
   );
 
 project
   .command("status <ref> <status>")
   .description("set project status (idea|active|paused|done|dropped)")
-  .action((ref: string, status: string) => {
-    try {
-      const vault = openVault();
-      const note = setProjectStatus(vault, ref, status);
-      console.log(pc.green(`${note.title} → ${status}`));
-    } catch (err) {
-      fail(err);
-    }
-  });
+  .action(
+    writing((ref: string, status: string) => {
+      try {
+        const vault = openVault();
+        const note = setProjectStatus(vault, ref, status);
+        console.log(pc.green(`${note.title} → ${status}`));
+      } catch (err) {
+        fail(err);
+      }
+    }),
+  );
 
 program
   .command("links <ref...>")
@@ -716,16 +751,18 @@ program
   .command("revert <ref...>")
   .description("put a note back as it was right after a commit, as a new commit")
   .requiredOption("--to <hash>", "a commit from `big-brain history`")
-  .action((refWords: string[], opts: { to: string }) => {
-    try {
-      const { note, version, committed } = openVault().revertNote(refWords.join(" "), opts.to);
-      console.log(pc.green(`Reverted ${note.path} to ${versionLine(version)}`));
-      if (!committed)
-        console.log(pc.yellow("Not committed: git.autoCommit is off or the commit failed"));
-    } catch (err) {
-      fail(err);
-    }
-  });
+  .action(
+    writing((refWords: string[], opts: { to: string }) => {
+      try {
+        const { note, version, committed } = openVault().revertNote(refWords.join(" "), opts.to);
+        console.log(pc.green(`Reverted ${note.path} to ${versionLine(version)}`));
+        if (!committed)
+          console.log(pc.yellow("Not committed: git.autoCommit is off or the commit failed"));
+      } catch (err) {
+        fail(err);
+      }
+    }),
+  );
 
 program
   .command("tags")
@@ -748,70 +785,74 @@ importCmd
   .option("--folder <folder>", "vault folder for the notes", MEM_DEFAULT_FOLDER)
   .option("--dry-run", "show what would be imported without writing anything")
   .option("--json", "JSON output")
-  .action((source: string, opts: { folder: string; dryRun?: boolean; json?: boolean }) => {
-    try {
-      // Progress for a large import, on a terminal only.
-      const tty = process.stderr.isTTY && !opts.json;
-      let shown = 0;
-      const result = importMem(openVault(), source, {
-        folder: opts.folder,
-        dryRun: opts.dryRun,
-        onProgress: (done, total) => {
-          if (!tty || total < 200 || (done - shown < 100 && done !== total)) return;
-          shown = done;
-          process.stderr.write(`\r  writing ${done}/${total} files…${done === total ? "\n" : ""}`);
-        },
-      });
-      if (opts.json) return console.log(JSON.stringify(result, null, 2));
-      const count = (items: { status: string }[], status: string) =>
-        items.filter((i) => i.status === status).length;
-      const verb = result.dryRun ? "to add" : "added";
-      console.log(
-        pc.bold(
-          `Mem import into ${result.folder}${result.dryRun ? " (dry run, nothing written)" : ""}`,
-        ),
-      );
-      console.log(
-        `  notes: ${count(result.notes, "add")} ${verb}, ${count(result.notes, "exists")} already there`,
-      );
-      console.log(
-        `  attachments: ${count(result.attachments, "add")} ${verb}, ${count(result.attachments, "exists")} already there`,
-      );
-      if (result.collections.length > 0) {
-        console.log(`  collections as tags: ${result.collections.map((t) => `#${t}`).join(" ")}`);
-      }
-      if (result.renamed > 0) {
+  .action(
+    writing((source: string, opts: { folder: string; dryRun?: boolean; json?: boolean }) => {
+      try {
+        // Progress for a large import, on a terminal only.
+        const tty = process.stderr.isTTY && !opts.json;
+        let shown = 0;
+        const result = importMem(openVault(), source, {
+          folder: opts.folder,
+          dryRun: opts.dryRun,
+          onProgress: (done, total) => {
+            if (!tty || total < 200 || (done - shown < 100 && done !== total)) return;
+            shown = done;
+            process.stderr.write(
+              `\r  writing ${done}/${total} files…${done === total ? "\n" : ""}`,
+            );
+          },
+        });
+        if (opts.json) return console.log(JSON.stringify(result, null, 2));
+        const count = (items: { status: string }[], status: string) =>
+          items.filter((i) => i.status === status).length;
+        const verb = result.dryRun ? "to add" : "added";
         console.log(
-          `  renamed to keep names unique: ${result.renamed} (" (Mem)" or a number; Mem's title is kept as mem_title)`,
-        );
-      }
-      if (result.report) {
-        console.log(pc.yellow(`  Mem listed what it couldn't export in ${result.report}`));
-      }
-      if (result.unresolvedLinks.length > 0) {
-        console.log(
-          pc.yellow(
-            `  links kept as written (target not in the export): ${result.unresolvedLinks.length}`,
+          pc.bold(
+            `Mem import into ${result.folder}${result.dryRun ? " (dry run, nothing written)" : ""}`,
           ),
         );
-        for (const l of result.unresolvedLinks.slice(0, 10)) console.log(pc.dim(`    ${l}`));
-      }
-      if (result.skipped.length > 0) {
         console.log(
-          pc.yellow(`  not imported or imported with a caveat: ${result.skipped.length}`),
+          `  notes: ${count(result.notes, "add")} ${verb}, ${count(result.notes, "exists")} already there`,
         );
-        for (const l of result.skipped.slice(0, 10)) console.log(pc.dim(`    ${l}`));
+        console.log(
+          `  attachments: ${count(result.attachments, "add")} ${verb}, ${count(result.attachments, "exists")} already there`,
+        );
+        if (result.collections.length > 0) {
+          console.log(`  collections as tags: ${result.collections.map((t) => `#${t}`).join(" ")}`);
+        }
+        if (result.renamed > 0) {
+          console.log(
+            `  renamed to keep names unique: ${result.renamed} (" (Mem)" or a number; Mem's title is kept as mem_title)`,
+          );
+        }
+        if (result.report) {
+          console.log(pc.yellow(`  Mem listed what it couldn't export in ${result.report}`));
+        }
+        if (result.unresolvedLinks.length > 0) {
+          console.log(
+            pc.yellow(
+              `  links kept as written (target not in the export): ${result.unresolvedLinks.length}`,
+            ),
+          );
+          for (const l of result.unresolvedLinks.slice(0, 10)) console.log(pc.dim(`    ${l}`));
+        }
+        if (result.skipped.length > 0) {
+          console.log(
+            pc.yellow(`  not imported or imported with a caveat: ${result.skipped.length}`),
+          );
+          for (const l of result.skipped.slice(0, 10)) console.log(pc.dim(`    ${l}`));
+        }
+        const more = result.unresolvedLinks.length > 10 || result.skipped.length > 10;
+        console.log(
+          pc.dim(
+            `${more ? "  --json lists everything. " : "  "}${result.dryRun ? "Run it again without --dry-run to import." : "Next: big-brain doctor checks the vault, and big-brain index builds semantic search."}`,
+          ),
+        );
+      } catch (err) {
+        fail(err);
       }
-      const more = result.unresolvedLinks.length > 10 || result.skipped.length > 10;
-      console.log(
-        pc.dim(
-          `${more ? "  --json lists everything. " : "  "}${result.dryRun ? "Run it again without --dry-run to import." : "Next: big-brain doctor checks the vault, and big-brain index builds semantic search."}`,
-        ),
-      );
-    } catch (err) {
-      fail(err);
-    }
-  });
+    }),
+  );
 
 program
   .command("doctor")
