@@ -25,6 +25,8 @@ npm run build
 npm link        # optional: puts your local build on PATH as big-brain / big-brain-mcp
 ```
 
+Semantic search's add-on isn't a dependency. To work on it, add it without touching package.json or the lockfile: `npm install --no-save @huggingface/transformers@^3.8.1` (with `SHARP_IGNORE_GLOBAL_LIBVIPS=1` in front if sharp fails to install). Don't add `--package-lock=false`, which re-resolves every other dependency to its newest allowed version, so your Biome and TypeScript stop matching CI's. `npm ci` removes the add-on again.
+
 Before opening a pull request, run the same checks CI runs:
 
 ```bash

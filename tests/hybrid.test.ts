@@ -473,6 +473,12 @@ describe("semantic search on by default", () => {
       const notes = runDoctor(vault).filter((f) => f.rule === "semantic-search-off");
       expect(notes).toHaveLength(1);
       expect(notes[0]!.severity).toBe("info");
+      // The source-checkout advice keeps the lockfile in force.
+      expect(notes[0]!.message).toContain(
+        "`npm install --no-save @huggingface/transformers@^3.8.1`",
+      );
+      expect(notes[0]!.message).not.toContain("--package-lock=false");
+      expect(notes[0]!.message).toContain("SHARP_IGNORE_GLOBAL_LIBVIPS=1");
       process.env.BIG_BRAIN_SEMANTIC = "off";
       expect(runDoctor(new Vault(dir)).some((f) => f.rule === "semantic-search-off")).toBe(false);
     },

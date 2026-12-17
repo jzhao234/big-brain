@@ -74,6 +74,8 @@ npm install -g @jzhao234/big-brain @huggingface/transformers@^3.8.1
 big-brain index --vault ~/brain   # optional: build the index now rather than on the first search
 ```
 
+If that install fails while installing `sharp`, a system-wide libvips is the usual cause (Homebrew's `vips`, Arch's `libvips`): run it again with `SHARP_IGNORE_GLOBAL_LIBVIPS=1` in front.
+
 To work on big-brain itself, install from source instead: `git clone https://github.com/jzhao234/big-brain.git && cd big-brain && npm install && npm run build && npm link`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Quickstart
