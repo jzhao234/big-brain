@@ -308,16 +308,13 @@ function headingFindings(note: Note): DoctorFinding[] {
 interface HeadingGroup {
   text: string;
   count: number;
-  /**
-   * Where the group sits, by text: the headings above it (outermost first),
-   * its own text, and which of the groups with that same path it is.
-   */
-  key: string;
+  /** Where the group sits, by text: the headings above it (outermost first) and its own text. */
+  path: string;
 }
 
 /** Each heading among its siblings, with how many siblings share its text. */
 function headingGroups(note: Note): HeadingGroup[] {
-  const groups = new Map<string, HeadingGroup & { path: string }>();
+  const groups = new Map<string, HeadingGroup>();
   // Parents are identified by line, not text: two "## Log" sections are
   // different parents even though they share a name.
   const parents: Array<{ depth: number; line: number; text: string }> = [];
@@ -325,17 +322,12 @@ function headingGroups(note: Note): HeadingGroup[] {
     while (parents.length > 0 && parents[parents.length - 1]!.depth >= h.depth) parents.pop();
     const id = `${parents[parents.length - 1]?.line ?? -1}\0${nameKey(h.text)}`;
     const path = [...parents.map((p) => nameKey(p.text)), nameKey(h.text)].join("\0");
-    const group = groups.get(id) ?? { text: h.text, count: 0, key: "", path };
+    const group = groups.get(id) ?? { text: h.text, count: 0, path };
     group.count++;
     groups.set(id, group);
     parents.push({ depth: h.depth, line: h.line, text: h.text });
   }
-  const seen = new Map<string, number>();
-  return [...groups.values()].map(({ path, ...g }) => {
-    const n = seen.get(path) ?? 0;
-    seen.set(path, n + 1);
-    return { ...g, key: `${path}\0${n}` };
-  });
+  return [...groups.values()];
 }
 
 /** Headings repeated among their siblings, with how many times. */
@@ -345,33 +337,46 @@ function repeatedHeadings(note: Note): HeadingGroup[] {
 
 /**
  * Repeated headings a write made worse. Each repeat in the new version is
- * matched to the same place in the old one (same headings above it, same
- * text) and reported if it has more copies than it had there. A repeat with no
- * such place (its section was renamed or moved) is matched instead to a vanished
- * section's repeat of the same text with at least as many copies, and
- * reported only if there is none. Lines shifting, parents renamed and repeats
- * removed elsewhere therefore don't count; a new or grown repeat always does.
+ * matched to a group at the same place in the old one (same headings above
+ * it, same text) with at least as many copies; several groups can share a
+ * place (two "## Work" sections), so they're matched as a pool, smallest
+ * sufficient count first. A repeat whose place has no such group gained
+ * copies. One whose place didn't exist before (its section was renamed or
+ * moved) is matched the same way against old groups whose place is gone.
+ * Lines shifting, parents renamed and repeats removed elsewhere therefore
+ * don't count; a new or grown repeat always does.
  */
 function worseHeadings(before: Note | undefined, after: Note): HeadingGroup[] {
   if (after.archived) return [];
   const was = before && !before.archived ? headingGroups(before) : [];
-  const wasAt = new Map(was.map((g) => [g.key, g]));
-  const nowKeys = new Set(headingGroups(after).map((g) => g.key));
-  // Old groups whose place no longer exists, for repeats that moved.
-  const vanished = was.filter((g) => !nowKeys.has(g.key)).sort((a, b) => a.count - b.count);
-  const worse: HeadingGroup[] = [];
+  const now = headingGroups(after);
+  const nowPaths = new Set(now.map((g) => g.path));
+  const pools = new Map<string, number[]>();
+  const vanished: HeadingGroup[] = [];
+  for (const g of was) {
+    if (nowPaths.has(g.path)) pools.set(g.path, [...(pools.get(g.path) ?? []), g.count]);
+    else vanished.push(g);
+  }
+  for (const pool of pools.values()) pool.sort((a, b) => a - b);
+  vanished.sort((a, b) => a.count - b.count);
+  const claim = (pool: number[], count: number) => {
+    const i = pool.findIndex((c) => c >= count);
+    if (i !== -1) pool.splice(i, 1);
+    return i !== -1;
+  };
+  const worse = new Set<HeadingGroup>();
   const unplaced: HeadingGroup[] = [];
-  for (const g of repeatedHeadings(after)) {
-    const old = wasAt.get(g.key);
-    if (old === undefined) unplaced.push(g);
-    else if (g.count > old.count) worse.push(g);
+  for (const g of now.filter((r) => r.count > 1).sort((a, b) => a.count - b.count)) {
+    const pool = pools.get(g.path);
+    if (pool === undefined) unplaced.push(g);
+    else if (!claim(pool, g.count)) worse.add(g);
   }
   for (const g of unplaced) {
     const i = vanished.findIndex((v) => nameKey(v.text) === nameKey(g.text) && v.count >= g.count);
-    if (i === -1) worse.push(g);
+    if (i === -1) worse.add(g);
     else vanished.splice(i, 1);
   }
-  return worse;
+  return now.filter((g) => worse.has(g));
 }
 
 function headingFinding(note: Note, repeat: HeadingGroup): DoctorFinding {

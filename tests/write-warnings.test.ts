@@ -337,6 +337,16 @@ describe("write warning edge cases", () => {
     expect(shifted.blocks[1]!.match(/duplicate-heading/g)).toHaveLength(1);
   });
 
+  it("doesn't re-report a repeat when an earlier same-named section is deleted", async () => {
+    write("notes/A.md", "# A\n\n## Work\n\n### Log\n\n## Work\n\n### Log\n\n### Log\n\n### Log\n");
+    const client = await connect();
+    const { blocks } = await call(client, "replace_note_body", {
+      ref: "A",
+      body: "# A\n\n## Work\n\n### Log\n\n### Log\n\n### Log\n",
+    });
+    expect(blocks).toHaveLength(1);
+  });
+
   it("flags a link a removed alias leaves tied between two filenames", async () => {
     write("notes/A.md", "---\naliases: [Target]\n---\n# A\n\nSee [[Target]].\n");
     write("a/Target.md", "---\ntitle: One\n---\n# One\n");
