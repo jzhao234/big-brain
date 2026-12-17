@@ -356,6 +356,25 @@ describe("write warning edge cases", () => {
     expect(blocks).toHaveLength(1);
   });
 
+  it("names the section that grew when a write renames another", async () => {
+    const swap = (a: string, b: string) =>
+      `# A\n\n## ${a}\n\n${"### Log\n\n".repeat(3)}## ${b}\n\n${"### Log\n\n".repeat(2)}`;
+    write("notes/A.md", swap("Work", "Done"));
+    const client = await connect();
+    const swapped = await call(client, "replace_note_body", {
+      ref: "A",
+      body: `# A\n\n## Done\n\n${"### Log\n\n".repeat(3)}## Work\n\n${"### Log\n\n".repeat(2)}`,
+    });
+    expect(swapped.blocks).toHaveLength(1);
+    write("notes/B.md", "# B\n\n## D1\n\n### Log\n\n### Log\n\n### Log\n\n## D2\n\n### Log\n");
+    const grown = await call(client, "replace_note_body", {
+      ref: "B",
+      body: "# Renamed\n\n## D1\n\n### Log\n\n### Log\n\n### Log\n\n## D2\n\n### Log\n\n### Log\n",
+    });
+    expect(grown.blocks[1]).toContain('Heading "Log" appears 2 times');
+    expect(grown.blocks[1]).not.toContain("appears 3 times");
+  });
+
   it("flags a link a removed alias leaves tied between two filenames", async () => {
     write("notes/A.md", "---\naliases: [Target]\n---\n# A\n\nSee [[Target]].\n");
     write("a/Target.md", "---\ntitle: One\n---\n# One\n");

@@ -336,34 +336,38 @@ function repeatedHeadings(note: Note): HeadingGroup[] {
 }
 
 /**
- * Repeated headings a write made worse, by matching the new version's
- * repeats to the old version's groups in two passes. First by place (same
- * headings above, same text): several groups can share a place (two "## Work"
- * sections), so they're a pool, and each repeat claims the smallest old count
- * at least as large as its own. Then a repeat left over (its section was
- * renamed or moved, or its place has no big enough group) may claim any old
- * group of the same text that nothing claimed. A repeat that claims nothing
- * gained copies. Lines shifting, sections renamed, moved or deleted, and
- * repeats removed elsewhere therefore don't count; a new or grown repeat
- * always does.
+ * Repeated headings a write made worse. Sections have no identity that
+ * survives an edit (lines shift, sections are renamed, moved or deleted, and
+ * several can share a name), so each repeat in the new version is matched to
+ * a distinct group of the same text in the old version with at least as many
+ * copies; a repeat left unmatched gained copies. Taking repeats largest first
+ * and giving each any big enough group matches as many as possible (every
+ * group big enough for one is big enough for all smaller ones), so whether a
+ * write made things worse doesn't depend on where its sections went. Which
+ * repeat gets reported does: a repeat whose own place (same headings above,
+ * same text) has a big enough group goes first among equals and takes that
+ * group, so the repeat that grew is the one named.
  */
 function worseHeadings(before: Note | undefined, after: Note): HeadingGroup[] {
   if (after.archived) return [];
   const was = before && !before.archived ? headingGroups(before) : [];
   const now = headingGroups(after);
+  const fits = (old: HeadingGroup, g: HeadingGroup) =>
+    nameKey(old.text) === nameKey(g.text) && old.count >= g.count;
+  const local = (g: HeadingGroup) => was.some((o) => o.path === g.path && fits(o, g));
+  const repeats = now
+    .filter((g) => g.count > 1)
+    .sort((a, b) => b.count - a.count || Number(local(b)) - Number(local(a)));
   const claimed = new Set<HeadingGroup>();
-  const claim = (g: HeadingGroup, fits: (old: HeadingGroup) => boolean) => {
-    const old = was
-      .filter((o) => !claimed.has(o) && fits(o) && o.count >= g.count)
-      .sort((a, b) => a.count - b.count)[0];
-    if (old) claimed.add(old);
-    return old !== undefined;
-  };
-  const repeats = now.filter((g) => g.count > 1).sort((a, b) => a.count - b.count);
-  const unplaced = repeats.filter((g) => !claim(g, (o) => o.path === g.path));
-  const worse = new Set(
-    unplaced.filter((g) => !claim(g, (o) => nameKey(o.text) === nameKey(g.text))),
-  );
+  const worse = new Set<HeadingGroup>();
+  for (const g of repeats) {
+    const open = was.filter((o) => !claimed.has(o) && fits(o, g));
+    const pick =
+      open.filter((o) => o.path === g.path).sort((a, b) => a.count - b.count)[0] ??
+      open.sort((a, b) => a.count - b.count)[0];
+    if (pick) claimed.add(pick);
+    else worse.add(g);
+  }
   return now.filter((g) => worse.has(g));
 }
 
