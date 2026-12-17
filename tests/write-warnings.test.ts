@@ -241,3 +241,72 @@ describe("CLI write warnings", () => {
     expect(err).toBe("");
   });
 });
+
+describe("write warning edge cases", () => {
+  it("flags the note's own link that a removed alias breaks", async () => {
+    write("projects/Fleet.md", "---\naliases: [Agents]\n---\n# Fleet\n\nSee [[Agents]].\n");
+    const client = await connect();
+    const { blocks } = await call(client, "update_frontmatter", {
+      ref: "Fleet",
+      updates: { aliases: null },
+    });
+    expect(blocks[1]).toContain("broken-link in projects/Fleet.md: [[Agents]] does not resolve");
+  });
+
+  it("matches links written with .md or ./ to a removed alias", async () => {
+    write("projects/Fleet.md", "---\naliases: [Agents]\n---\n# Fleet\n");
+    write("notes/Plan.md", "# Plan\n\n[[Agents.md]] and [[./Agents]]\n");
+    const client = await connect();
+    const { blocks } = await call(client, "update_frontmatter", {
+      ref: "Fleet",
+      updates: { aliases: null },
+    });
+    expect(blocks[1]).toContain("[[Agents.md]] does not resolve");
+    expect(blocks[1]).toContain("[[./Agents]] does not resolve");
+  });
+
+  it("doesn't count an attachment embed as a link a removed alias broke", async () => {
+    write("projects/Fleet.md", "---\naliases: [report.pdf]\n---\n# Fleet\n");
+    write("notes/Plan.md", "# Plan\n\n![[report.pdf]]\n");
+    const client = await connect();
+    const { blocks } = await call(client, "update_frontmatter", {
+      ref: "Fleet",
+      updates: { aliases: null },
+    });
+    expect(blocks).toHaveLength(1);
+  });
+
+  it("flags a repeated heading only when the write repeats it more", async () => {
+    write("notes/A.md", "# A\n\n## Log\n\n## Log\n\n## Log\n");
+    const client = await connect();
+    const fewer = await call(client, "replace_note_body", {
+      ref: "A",
+      body: "# A\n\nA new intro line.\n\n## Log\n\n## Log\n",
+    });
+    expect(fewer.blocks).toHaveLength(1);
+    const shifted = await call(client, "edit_note", {
+      ref: "A",
+      old_text: "A new intro line.",
+      new_text: "Two\n\nintro lines.",
+    });
+    expect(shifted.blocks).toHaveLength(1);
+    const more = await call(client, "append_note", { ref: "A", text: "## Log\n\n- more" });
+    expect(more.blocks[1]).toContain('Heading "Log" appears 3 times');
+  });
+
+  it("reports what an import's notes broke", async () => {
+    const { writes } = await recordNoteWrites(() =>
+      vault.addFiles(
+        [
+          { path: "notes/Imported.md", content: "# Imported\n\n[[Never written]]\n" },
+          { path: "notes/picture.png", content: new Uint8Array([1, 2, 3]) },
+        ],
+        "import",
+      ),
+    );
+    expect(writes.map((w) => w.after.path)).toEqual(["notes/Imported.md"]);
+    expect(writeWarnings(writes).map((f) => f.message)).toEqual([
+      "[[Never written]] does not resolve to any note",
+    ]);
+  });
+});

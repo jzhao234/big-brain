@@ -11,7 +11,7 @@ import type { NoteWrite } from "./note-writes.js";
 import { projectStatus } from "./projects.js";
 import type { DoctorFinding, Heading, Note } from "./types.js";
 import { fencedLines, nameKey, todayISO } from "./util.js";
-import { sameRank, type Vault } from "./vault.js";
+import { refNameKey, sameRank, type Vault } from "./vault.js";
 
 /** Lint the vault: broken links, duplicate names, stale projects, overdue tasks, hygiene. */
 /** When each line of a note was last committed (ms), by `git blame`. */
@@ -300,7 +300,11 @@ function frontmatterFindings(note: Note): DoctorFinding[] {
  * structure and are not flagged.
  */
 function headingFindings(note: Note): DoctorFinding[] {
-  const findings: DoctorFinding[] = [];
+  return repeatedHeadings(note).map((repeat) => headingFinding(note, repeat));
+}
+
+/** Headings repeated among their siblings, with how many times. */
+function repeatedHeadings(note: Note): Array<{ text: string; count: number }> {
   const counts = new Map<string, { text: string; count: number }>();
   // Parents are identified by line, not text: two "## Log" sections are
   // different parents even though they share a name.
@@ -313,16 +317,16 @@ function headingFindings(note: Note): DoctorFinding[] {
     counts.set(key, entry);
     parents.push({ depth: h.depth, line: h.line });
   }
-  for (const { text: h, count } of counts.values()) {
-    if (count < 2) continue;
-    findings.push({
-      severity: "warning",
-      rule: "duplicate-heading",
-      message: `Heading "${h}" appears ${count} times in the same section; appends under it go to the first one, so merge or rename the others`,
-      path: note.path,
-    });
-  }
-  return findings;
+  return [...counts.values()].filter((c) => c.count > 1);
+}
+
+function headingFinding(note: Note, repeat: { text: string; count: number }): DoctorFinding {
+  return {
+    severity: "warning",
+    rule: "duplicate-heading",
+    message: `Heading "${repeat.text}" appears ${repeat.count} times in the same section; appends under it go to the first one, so merge or rename the others`,
+    path: note.path,
+  };
 }
 
 function duplicateNameMessage(name: string, paths: string[]): string {
@@ -387,8 +391,9 @@ export function noteFindings(vault: Vault, note: Note): DoctorFinding[] {
 }
 
 /**
- * Links in other notes that pointed at a note by a name it no longer has (a
- * changed title or a removed alias) and now resolve to nothing.
+ * Links that pointed at a note by a name it no longer has (a changed title or
+ * a removed alias) and now resolve to nothing: in other notes, and in the note
+ * itself, whose own copy of such a link its earlier state can't show as new.
  */
 function linksLeftBroken(vault: Vault, before: Note, after: Note): DoctorFinding[] {
   const kept = noteNames(after);
@@ -396,12 +401,12 @@ function linksLeftBroken(vault: Vault, before: Note, after: Note): DoctorFinding
   if (lost.size === 0) return [];
   const findings: DoctorFinding[] = [];
   for (const other of vault.notes(false)) {
-    if (other.path === after.path) continue;
     const reported = new Set<string>();
     for (const link of other.links) {
-      const name = nameKey(link.target);
-      if (!lost.has(name) || reported.has(name) || vault.resolveLink(link)) continue;
-      reported.add(name);
+      const name = refNameKey(link.target);
+      if (!lost.has(name) || reported.has(link.target) || isAttachmentTarget(link.target)) continue;
+      if (vault.resolveLink(link)) continue;
+      reported.add(link.target);
       findings.push(brokenLink(other, link.target));
     }
   }
@@ -427,8 +432,21 @@ export function writeWarnings(writes: NoteWrite[]): DoctorFinding[] {
   const reported = new Set<string>();
   for (const { vault, before, after } of byPath.values()) {
     const had = new Set((before ? noteFindings(vault, before) : []).map(key));
+    // A repeated heading is new only if it's repeated more often than before,
+    // compared by its text: a write that adds lines shifts every heading, and
+    // one that removes a repeat isn't making things worse.
+    const headingCounts = new Map<string, number>();
+    for (const r of before ? repeatedHeadings(before) : []) {
+      const text = nameKey(r.text);
+      headingCounts.set(text, Math.max(headingCounts.get(text) ?? 0, r.count));
+    }
     const found = [
-      ...noteFindings(vault, after).filter((f) => !had.has(key(f))),
+      ...noteFindings(vault, after).filter(
+        (f) => f.rule !== "duplicate-heading" && !had.has(key(f)),
+      ),
+      ...(after.archived ? [] : repeatedHeadings(after))
+        .filter((r) => r.count > (headingCounts.get(nameKey(r.text)) ?? 1))
+        .map((r) => headingFinding(after, r)),
       ...(before ? linksLeftBroken(vault, before, after) : []),
     ];
     for (const f of found) {

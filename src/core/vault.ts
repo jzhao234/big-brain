@@ -271,8 +271,7 @@ export class Vault {
    */
   nameCandidates(ref: string): NameMatch[] {
     if (this.byPath(ref)) return [];
-    const key = nameKey(cleanRef(ref).replace(/\.md$/, ""));
-    return [...(this.names().get(key) ?? [])];
+    return [...(this.names().get(refNameKey(ref)) ?? [])];
   }
 
   /** Notes whose title or an alias is this name (case-insensitive), archived ones included. */
@@ -797,6 +796,10 @@ export class Vault {
       this.refresh();
       throw err;
     }
+    for (const file of added) {
+      const note = this.notesByPath.get(toPosix(file.rel));
+      if (note) noteWritten(this, undefined, note);
+    }
     if (added.length > 0) {
       // git hashes every byte it stages: allow 10 s, plus a second per 50 MB
       // and per 500 files.
@@ -894,6 +897,11 @@ export function sameRank(a: NameMatch, b: NameMatch): boolean {
 
 function cleanRef(ref: string): string {
   return toPosix(ref.trim()).replace(/^\.\//, "");
+}
+
+/** The name a reference looks up (`./Fleet.md` and `fleet` both look up "fleet"). */
+export function refNameKey(ref: string): string {
+  return nameKey(cleanRef(ref).replace(/\.md$/, ""));
 }
 
 const warned = new Set<string>();
